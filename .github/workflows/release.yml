@@ -40,7 +40,7 @@ jobs:
           [ "$TAG" = "v$VERSION" ] || { echo "::error::Tag $TAG does not match the version in package.json ($VERSION)"; exit 1; }
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$TAG is not on main"; exit 1; }
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       # Takumi Guard, as in ci.yml (https://shisho.dev/docs/ja/t/guard/quickstart/npm/).
@@ -93,7 +93,7 @@ jobs:
           TARBALL: ${{ needs.build.outputs.tarball }}
           EXPECTED: ${{ needs.build.outputs.sha256 }}
         run: echo "$EXPECTED  package/$TARBALL" | sha256sum --check -
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       # Staging needs npm 11.15 or later, newer than the one that comes with Node 24. It comes through the guard too.
