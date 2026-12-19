@@ -28,6 +28,7 @@ Options
   --pseudonymize           Replace uids, IP addresses and user agents with pseudonyms
   --admins uid1,uid2       Uids allowed to change permissions and accounts; a change by anyone else is a high finding
   --threshold rule=N       Change the threshold of a detection rule (repeatable), e.g. --threshold authz-probing=5
+  --fail-on LEVEL          Exit 1 when a finding meets or exceeds info|low|medium|high (for CI/cron)
   -h, --help               Show this help
 `;
 
@@ -94,6 +95,7 @@ function runDigest(args: string[]): number {
         pseudonymize: { type: "boolean" },
         admins: { type: "string" },
         threshold: { type: "string", multiple: true },
+        "fail-on": { type: "string" },
       },
     }),
   );
@@ -107,7 +109,10 @@ function runDigest(args: string[]): number {
   const pseudonymize = values.pseudonymize === true;
   const admins = values.admins === undefined ? undefined : values.admins.split(",").filter(Boolean);
   const thresholds = thresholdsOf(values.threshold);
+  const failOn = values["fail-on"];
+  const findingLevels = ["info", "low", "medium", "high"];
   if (thresholds === undefined) return fail("Bad --threshold, expected rule=N.", DIGEST_HELP);
+  if (failOn !== undefined && !findingLevels.includes(failOn)) return fail("Bad --fail-on, expected info|low|medium|high.", DIGEST_HELP);
   if (!["markdown", "json"].includes(format) || Number.isNaN(top) || Number.isNaN(maxChars)) return fail("Bad option value.", DIGEST_HELP);
   if (file === undefined && process.stdin.isTTY) {
     process.stdout.write(DIGEST_HELP);
@@ -124,6 +129,9 @@ function runDigest(args: string[]): number {
   const result = digest(logs, { top, maxChars, pseudonymize, admins, thresholds });
   process.stdout.write(format === "json" ? `${JSON.stringify(result.data, null, 2)}\n` : result.markdown);
   if (skipped > 0) process.stderr.write(`resultlog: skipped ${skipped} line(s) that were not JSON\n`);
+  if (failOn !== undefined && result.data.findings.some((f) => findingLevels.indexOf(f.severity) >= findingLevels.indexOf(failOn))) {
+    return 1;
+  }
   return 0;
 }
 

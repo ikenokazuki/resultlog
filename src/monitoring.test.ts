@@ -4,9 +4,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { errAsync, okAsync } from "neverthrow";
-import { configure, defineError, firestoreIdempotency, logContext, wrapCall, wrapEvent } from "./index.js";
+import { configure, defineError, firestoreIdempotency, logContext, wrapBlocking, wrapCall, wrapEvent } from "./index.js";
 import { files, monitoring } from "./monitoring.js";
-import { callableRequest, captureLogs, cloudEvent } from "./testing.js";
+import { authBlockingEvent, callableRequest, captureLogs, cloudEvent } from "./testing.js";
 
 // ---- A reader for the subset of the Logging query language that the generated filters use -----------------------
 
@@ -25,7 +25,7 @@ const SEVERITIES = ["DEFAULT", "DEBUG", "INFO", "NOTICE", "WARNING", "ERROR", "C
  * AND / OR, with parentheses. As in Logging: OR binds tighter than AND, and = and : ignore letter case (=~ does not).
  */
 function matches(filter: string, entry: Json): boolean {
-  const tokens = filter.match(/"(?:[^"\\]|\\.)*"|=~|>=|<=|[()=:<>]|\*|\bAND\b|\bOR\b|[^\s()=:<>"*]+/g) ?? [];
+  const tokens = filter.match(/"(?:[^"\\]|\\.)*"|=~|>=|<=|[()=:<>]|\*|\bAND\b|\bOR\b|\bNOT\b|[^\s()=:<>"*]+/g) ?? [];
   let at = 0;
   const peek = () => tokens[at];
   const take = () => tokens[at++] as string;
@@ -49,6 +49,10 @@ function matches(filter: string, entry: Json): boolean {
     return result;
   };
   const term = (): boolean => {
+    if (peek() === "NOT") {
+      take();
+      return !term();
+    }
     if (peek() === "(") {
       take();
       const inner = andExpr();
@@ -144,6 +148,11 @@ async function scenarios() {
       logContext.audit("sensitive_read");
       return okAsync(1);
     })(callableRequest({}, { uid: "u1" })),
+  );
+  await run("signup", () =>
+    wrapBlocking(() => okAsync(undefined))(
+      authBlockingEvent({ uid: "new-user", eventType: "providers/cloud.auth/eventTypes/user.beforeCreate:password" }),
+    ),
   );
   await run("timeout", async () => {
     configure({ timeoutSeconds: 0.06, timeoutMarginMs: 20 });
@@ -371,6 +380,7 @@ describe("alert policies", () => {
     expect(matches(filterOf("replayed"), asLogEntry(entries.security?.[0] as Json))).toBe(false);
     expect(matches(filterOf("permissions or accounts changed"), asLogEntry(entries.audit?.[0] as Json))).toBe(true);
     expect(matches(filterOf("permissions or accounts changed"), asLogEntry(entries["audit-read"]?.[0] as Json))).toBe(false);
+    expect(matches(filterOf("permissions or accounts changed"), asLogEntry(entries.signup?.[0] as Json))).toBe(false);
   });
 
   test("the LLM alert watches the three kinds of bad answer, as separate conditions in one policy", () => {
@@ -592,6 +602,25 @@ describe("dashboard", () => {
     expect(text).toContain('resource.label.service_name=one_of(\\"checkout\\")');
     expect(text).toContain('resource.labels.service_name=(\\"checkout\\")');
   });
+
+  test("request_latencies aggregates percentiles across revisions with ALIGN_DELTA and REDUCE_PERCENTILE", () => {
+    const widgets = tiles().map((t) => t.widget as Json);
+    const latencyChart = widgets.find((w) => w.title?.includes("Request latency")) as Json;
+    const dataSets = latencyChart.xyChart.dataSets as Json[];
+    expect(dataSets).toHaveLength(2);
+    expect(dataSets[0]?.timeSeriesQuery.timeSeriesFilter.aggregation).toMatchObject({
+      perSeriesAligner: "ALIGN_DELTA",
+      crossSeriesReducer: "REDUCE_PERCENTILE_50",
+      groupByFields: ["resource.label.service_name"],
+    });
+    expect(dataSets[1]?.timeSeriesQuery.timeSeriesFilter.aggregation).toMatchObject({
+      perSeriesAligner: "ALIGN_DELTA",
+      crossSeriesReducer: "REDUCE_PERCENTILE_95",
+      groupByFields: ["resource.label.service_name"],
+    });
+    expect(dataSets[0]?.legendTemplate).toBe("${resource.label.service_name} p50");
+    expect(dataSets[1]?.legendTemplate).toBe("${resource.label.service_name} p95");
+  });
 });
 
 describe("files and the README", () => {
@@ -620,6 +649,31 @@ describe("files and the README", () => {
     const [, displayName] = readme.match(/displayName="([^"]+)"/) ?? [];
     expect(Object.values(m.alerts).map((policy) => policy.displayName)).toContain(displayName);
     expect(readme).toContain("--validate-only");
+  });
+
+  test("custom prefix and services are respected in the README, alert documentation, and dashboard commands", () => {
+    const customOptions = { project: "my-project-123", prefix: "shop", services: ["checkout"] };
+    const customSet = files(customOptions);
+    const customReadme = customSet["README.md"] as string;
+    const customMonitoring = monitoring(customOptions);
+
+    expect(customReadme).toContain("shop_failures");
+    expect(customReadme).toContain("metrics/shop_failures.json");
+    expect(customReadme).toContain('displayName="shop: server errors"');
+    expect(customReadme).not.toContain("resultlog_failures");
+    expect(customReadme).not.toContain('displayName="resultlog: server errors"');
+    const named = [...customReadme.matchAll(/\b((?:metrics|alerts)\/[\w-]+\.json|dashboard\.json)\b/g)].map((found) => found[1] as string);
+    for (const path of named) expect(customSet[path]).toBeDefined();
+
+    for (const policy of Object.values(customMonitoring.alerts)) {
+      expect(policy.documentation.content).toContain("--project my-project-123");
+    }
+    expect(customMonitoring.alerts["server-errors"]?.documentation.content).toContain('resource.labels.service_name=("checkout")');
+    expect(customReadme).toContain("--project my-project-123");
+    expect(customReadme).toContain('resource.labels.service_name=("checkout")');
+    const aboutText = (customMonitoring.dashboard.mosaicLayout.tiles[0]?.widget as Json).text.content as string;
+    expect(aboutText).toContain("--project my-project-123");
+    expect(aboutText).toContain('resource.labels.service_name=("checkout")');
   });
 
   test("it tells the reader that four alerts watch the project itself, and that they fire on their own work too", () => {

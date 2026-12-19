@@ -63,12 +63,26 @@ describe("resultlog digest", () => {
     expect(result.stdout).not.toContain("mallory");
   });
 
+  test("--fail-on exits 1 when a finding meets or exceeds the severity, and 0 otherwise", () => {
+    // Fixture has one medium finding (authz-probing).
+    const hit = run(["digest", file, "--fail-on", "medium"]);
+    expect(hit.status).toBe(1);
+    expect(hit.stdout).toContain("authz-probing");
+
+    const hitEq = run(["digest", file, "--fail-on=low"]);
+    expect(hitEq.status).toBe(1);
+
+    const miss = run(["digest", file, "--fail-on", "high"]);
+    expect(miss.status).toBe(0);
+  });
+
   test.each([
     ["an option it does not know", ["--bogus"]],
     ["an option without its value", ["--top"]],
     ["a number that is not one", ["--top=abc"]],
     ["a format it cannot print", ["--format=xml"]],
     ["a threshold without a number", ["--threshold=authz-probing"]],
+    ["a bad --fail-on value", ["--fail-on=critical"]],
     ["a second file", ["other.jsonl"]],
   ])("refuses %s, with status 2 and the usage", (_name, args) => {
     const result = run(["digest", file, ...args]);

@@ -137,12 +137,13 @@ function logMetrics(prefix: string, services: string[]): Record<string, LogMetri
 // ---- Alert policies ----------------------------------------------------------------------------------------------
 
 const metricType = (prefix: string, key: string) => `logging.googleapis.com/user/${prefix}_${key}`;
-const DIGEST = "gcloud logging read 'resource.type=\"cloud_run_revision\"' --freshness=1h --format=json | npx resultlog digest";
+const digestCommand = (project: string, services: string[], freshness: string) =>
+  `gcloud logging read '${logScope(services)}' --project ${project} --freshness=${freshness} --format=json | npx resultlog digest`;
 
-function documentation(means: string, todo: string): Json {
+function documentation(means: string, todo: string, project: string, services: string[]): Json {
   return {
     mimeType: "text/markdown",
-    content: `**What it means:** ${means}\n\n**What to do:** ${todo}\n\nSee which entries and who is behind them: \`${DIGEST}\``,
+    content: `**What it means:** ${means}\n\n**What to do:** ${todo}\n\nSee which entries and who is behind them: \`${digestCommand(project, services, "1h")}\``,
   };
 }
 
@@ -160,15 +161,15 @@ const CHANGE_FILTERS = {
   firebase: `${ADMIN_ACTIVITY} AND protoPayload.serviceName=("firebase.googleapis.com" OR "apikeys.googleapis.com")`,
 };
 
-function changeDocumentation(means: string, todo: string, filter: string): Json {
+function changeDocumentation(means: string, todo: string, filter: string, project: string): Json {
   const who = "table(timestamp,protoPayload.authenticationInfo.principalEmail,protoPayload.requestMetadata.callerIp,protoPayload.methodName)";
   return {
     mimeType: "text/markdown",
-    content: `**What it means:** ${means}\n\n**What to do:** ${todo}\n\nWho did it, and from where: \`gcloud logging read '${filter}' --freshness=1d --format='${who}'\``,
+    content: `**What it means:** ${means}\n\n**What to do:** ${todo}\n\nWho did it, and from where: \`gcloud logging read '${filter}' --project ${project} --freshness=1d --format='${who}'\``,
   };
 }
 
-function alerts(prefix: string, services: string[], channels: string[], thresholds: Partial<Record<ThresholdName, number>>): Record<string, AlertPolicy> {
+function alerts(project: string, prefix: string, services: string[], channels: string[], thresholds: Partial<Record<ThresholdName, number>>): Record<string, AlertPolicy> {
   const base = { enabled: true, combiner: "OR", notificationChannels: channels, userLabels: { source: "resultlog" } };
   const counted = (title: string, key: string, extra: string, groupBy: string[], value: number, minutes: number): Json => ({
     displayName: title,
@@ -194,6 +195,8 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
       documentation: documentation(
         `More than ${errors} invocations of one function ended in a server-side error (severity ERROR or worse) within 5 minutes. Expected failures such as not-found are WARNING and don't count.`,
         "Open the failure groups in the digest, start with the most frequent `id`, and read its message, upstream calls and breadcrumbs.",
+        project,
+        services,
       ),
       conditions: [counted("Server errors per function", "failures", ' AND metric.label.severity=one_of("ERROR","CRITICAL","ALERT","EMERGENCY")', ["metric.label.error_name"], errors, 5)],
     },
@@ -204,6 +207,8 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
       documentation: documentation(
         `More than ${security} security events of one kind (refused calls, rejected input, ...) within 5 minutes.`,
         "Look at the findings in the digest: they name the actors and addresses behind the events (authz-probing, validation-fuzzing, many-accounts-one-ip, ...).",
+        project,
+        services,
       ),
       conditions: [counted("Security events per function and kind", "security_events", "", ["metric.label.event"], security, 5)],
     },
@@ -215,6 +220,8 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
       documentation: documentation(
         "An App Check token was used a second time: a recorded request is being replayed.",
         "Make sure replay protection (`consumeAppCheckToken`) is on for the endpoint and that requests whose token was already consumed are refused.",
+        project,
+        services,
       ),
       conditions: [onEntry("A replayed App Check token", 'jsonPayload.securityEvent="authn_token_reuse"')],
     },
@@ -226,8 +233,11 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
       documentation: documentation(
         "Someone changed permissions, or created, updated or deleted an account (an audit event such as authz_change or user_deleted).",
         "Check that the change was meant. The entry says who made it and from where.",
+        project,
+        services,
       ),
-      conditions: [onEntry("A permission or account change", 'jsonPayload.auditEvent=~"^(authz_(change|admin)|privilege_|user_(created|updated|archived|deleted))"')],
+      // Exclude self-service sign-ups recorded by wrapBlocking(beforeUserCreated).
+      conditions: [onEntry("A permission or account change", 'jsonPayload.auditEvent=~"^(authz_(change|admin)|privilege_|user_(created|updated|archived|deleted))" AND NOT jsonPayload.eventType:"beforeCreate"')],
     },
     timeouts: {
       ...base,
@@ -236,6 +246,8 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
       documentation: documentation(
         `More than ${timeouts} invocations of one function were cut off by the timeout guard within 10 minutes.`,
         "Look at the upstream calls in the failure group (`pending` shows a call that never answered) and at the function's timeout setting.",
+        project,
+        services,
       ),
       conditions: [counted("Timeouts per function", "timeouts", "", [], timeouts, 10)],
     },
@@ -246,6 +258,8 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
       documentation: documentation(
         `More than ${llm} invocations of one function had an LLM answer that was cut off, withheld by a filter, or interrupted within 10 minutes.`,
         "Check max_tokens, the prompt and the provider's status. These arrive with a 200, so no error was raised.",
+        project,
+        services,
       ),
       conditions: [
         counted("Answers cut off", "llm_truncated", "", [], llm, 10),
@@ -262,6 +276,7 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
         "Someone created, updated or deleted a ruleset or a release of Firebase Security Rules (Firestore, Cloud Storage, Realtime Database). Deploying your own rules does exactly this.",
         "Check that it was your deploy: the entry names the account and the address. A rule that opens a collection to everyone is how data leaks.",
         CHANGE_FILTERS.rules,
+        project,
       ),
       conditions: [{ displayName: "Security Rules changed", conditionMatchedLog: { filter: CHANGE_FILTERS.rules } }],
     },
@@ -274,6 +289,7 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
         "An IAM policy was set: members were added or removed or roles changed, on the project, on a service account, or on another resource such as a function (making a function public grants allUsers the invoker role).",
         "Check that the change was meant. The entry's request and response hold the policy that was set.",
         CHANGE_FILTERS.iam,
+        project,
       ),
       conditions: [{ displayName: "IAM policy set", conditionMatchedLog: { filter: CHANGE_FILTERS.iam } }],
     },
@@ -286,6 +302,7 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
         "A key, a JSON file that works as a password, was created for a service account, or one was uploaded.",
         "Prefer no keys at all (attached service accounts, workload identity). If it was not you, delete the key at once with `gcloud iam service-accounts keys delete`, then rotate whatever the account can reach and look at what it has done.",
         CHANGE_FILTERS.key,
+        project,
       ),
       conditions: [{ displayName: "Service account key created", conditionMatchedLog: { filter: CHANGE_FILTERS.key } }],
     },
@@ -298,6 +315,7 @@ function alerts(prefix: string, services: string[], channels: string[], threshol
         "A setting of the Firebase project changed (an app was added, changed or removed, a SHA certificate, the project itself), or an API key was created or changed.",
         "Check that it was meant. An app you do not know, or a key whose restrictions were lifted, is worth acting on.",
         CHANGE_FILTERS.firebase,
+        project,
       ),
       conditions: [{ displayName: "Firebase project or API key changed", conditionMatchedLog: { filter: CHANGE_FILTERS.firebase } }],
     },
@@ -334,10 +352,11 @@ function dashboard(prefix: string, project: string, services: string[]): Json {
     title,
   });
   const requests = cloudRun("Requests", "request_count", "STACKED_BAR", "ALIGN_DELTA", "REDUCE_SUM", ["metric.label.response_code_class"]);
-  const latency = (aligner: string, legend: string) => cloudRun("Latency", "request_latencies", "LINE", aligner, "REDUCE_MAX", ["resource.label.service_name"], legend);
+  const latency = (reducer: string, label: string) =>
+    cloudRun("Latency", "request_latencies", "LINE", "ALIGN_DELTA", reducer, ["resource.label.service_name"], `\${resource.label.service_name} ${label}`);
   const { title: _a, ...requestsSet } = requests;
-  const { title: _b, ...p50 } = latency("ALIGN_PERCENTILE_50", "p50");
-  const { title: _c, ...p95 } = latency("ALIGN_PERCENTILE_95", "p95");
+  const { title: _b, ...p50 } = latency("REDUCE_PERCENTILE_50", "p50");
+  const { title: _c, ...p95 } = latency("REDUCE_PERCENTILE_95", "p95");
   const tile = (xPos: number, yPos: number, width: number, height: number, widget: Json) => ({ xPos, yPos, width, height, widget });
   const panel = (title: string, filter: string) => ({ title, logsPanel: { filter: `${logScope(services)} AND ${filter}`, resourceNames: [`projects/${project}`] } });
   return {
@@ -350,7 +369,7 @@ function dashboard(prefix: string, project: string, services: string[]): Json {
           text: {
             format: "MARKDOWN",
             content:
-              "resultlog writes one entry per invocation. The charts count what it wrote (log-based metrics, and Cloud Run's own request metrics); the panels at the bottom list the entries.\n\nPer user or per address? Metrics must not carry those. Run the digest: `gcloud logging read 'resource.type=\"cloud_run_revision\"' --freshness=1d --format=json | npx resultlog digest`",
+              `resultlog writes one entry per invocation. The charts count what it wrote (log-based metrics, and Cloud Run's own request metrics); the panels at the bottom list the entries.\n\nPer user or per address? Metrics must not carry those. Run the digest: \`${digestCommand(project, services, "1d")}\``,
           },
         }),
         tile(0, 2, 6, 4, { title: "Requests by response class (Cloud Run)", xyChart: { dataSets: [requestsSet], yAxis: { scale: "LINEAR" } } }),
@@ -394,12 +413,14 @@ export function monitoring(options: MonitoringOptions): Monitoring {
   const { project, prefix, services, notificationChannels, thresholds } = check(options);
   return {
     metrics: logMetrics(prefix, services),
-    alerts: alerts(prefix, services, notificationChannels, thresholds),
+    alerts: alerts(project, prefix, services, notificationChannels, thresholds),
     dashboard: dashboard(prefix, project, services),
   };
 }
 
 function readme(project: string, m: Monitoring, options: MonitoringOptions): string {
+  const prefix = options.prefix ?? "resultlog";
+  const services = options.services ?? [];
   const policies = Object.values(m.alerts).map((p) => `- ${p.displayName}`).join("\n");
   const channels = (options.notificationChannels ?? []).length > 0;
   return `# resultlog monitoring for ${project}
@@ -431,9 +452,9 @@ Run these once. \`metrics create\` refuses a metric that exists, but \`policies 
 second copy. To change what you applied (a threshold, say: generate again with \`--threshold errors=10\`), replace it:
 
 \`\`\`bash
-gcloud logging metrics update resultlog_failures --config-from-file metrics/resultlog_failures.json --project ${project}
+gcloud logging metrics update ${prefix}_failures --config-from-file metrics/${prefix}_failures.json --project ${project}
 
-gcloud monitoring policies list --project ${project} --filter='displayName="resultlog: server errors"' --format='value(name)'
+gcloud monitoring policies list --project ${project} --filter='displayName="${prefix}: server errors"' --format='value(name)'
 gcloud monitoring policies update POLICY_NAME_FROM_ABOVE --policy-from-file alerts/server-errors.json --project ${project}
 \`\`\`
 
@@ -457,7 +478,7 @@ ${channels ? "The alerts notify the channels you gave." : "The alerts have no no
 ## Things to know
 
 - Counts come from log entries. With \`successSampleRate\` below 1 the metrics still count every failure, security event and audit event (those are always logged); only ordinary successes are thinned, which is why the request charts use Cloud Run's own metrics.
-- Per user or per address, run the digest: \`gcloud logging read 'resource.type="cloud_run_revision"' --freshness=1d --format=json | npx resultlog digest\`.
+- Per user or per address, run the digest: \`${digestCommand(project, services, "1d")}\`.
 - Thresholds are starting points: generate again with \`--threshold errors=10\` and replace the policy as described above.
 - Four of the alerts (Security Rules changed, IAM policy changed, service account key created, Firebase project or API key changed) are not about the functions: they watch the Admin Activity audit log, which Google always writes, for the whole project. They fire on your own deploys and changes too, which is the point: check that it was you. Delete the files under \`alerts/\` that you do not want before you apply.
 `;

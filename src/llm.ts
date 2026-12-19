@@ -37,13 +37,15 @@ const MAX_MODELS = 10;
 // The vocabulary providers share, not a list of providers. A key that names a token count says what it counts.
 const MODEL_KEY = /^model(_?id|_?version)?$/i;
 
-const FINISH_KEY = /^(finish|stop)_?reason$/i;
+const FINISH_KEY = /^(finish|stop|block)_?reason$/i;
 
 const USAGE_KEY = /usage/i;
 
-const OUT_OF_ROOM = /length|max.?tokens|context.?window/i;
+const OUT_OF_ROOM = /length|max(?:.?output)?.?tokens|context.?window/i;
 
 const WITHHELD = /filter|safety|refus|block|prohibit|recitation|spii/i;
+
+const UNSPECIFIED = /unspecified|^none$/i;
 
 /** Breadth-first over objects and the first items of arrays, so that what is near the top is found first. */
 function* walk(root: unknown, maxDepth: number): Generator<[key: string, value: unknown, depth: number]> {
@@ -68,7 +70,10 @@ function* walk(root: unknown, maxDepth: number): Generator<[key: string, value: 
 
 function tokenField(key: string): (typeof TOKEN_FIELDS)[number] | undefined {
   if (!/token/i.test(key)) return undefined;
-  if (/cach/i.test(key)) return /creat|writ/i.test(key) ? "cacheWriteTokens" : "cachedTokens";
+  if (/cach/i.test(key)) {
+    if (/no.?cach|uncach|non.?cach/i.test(key)) return undefined;
+    return /creat|writ/i.test(key) ? "cacheWriteTokens" : "cachedTokens";
+  }
   if (/reason|thought|think/i.test(key)) return "reasoningTokens";
   if (/total/i.test(key)) return "totalTokens";
   if (/input|prompt/i.test(key)) return "inputTokens";
@@ -84,7 +89,15 @@ function scanLlm(response: unknown): LlmCall {
     for (const [key, value, depth] of walk(response, 3)) {
       if (typeof value === "string" && call.model === undefined && depth <= 2 && MODEL_KEY.test(key)) call.model = value;
       else if (typeof value === "string" && call.finishReason === undefined && FINISH_KEY.test(key)) call.finishReason = value;
-      else if (usage === undefined && USAGE_KEY.test(key) && typeof value === "object" && value !== null && !Array.isArray(value)) {
+      else if (
+        call.finishReason === undefined &&
+        /incomplete/i.test(key) &&
+        typeof value === "object" &&
+        value !== null &&
+        typeof (value as { reason?: unknown }).reason === "string"
+      ) {
+        call.finishReason = (value as { reason: string }).reason;
+      } else if (usage === undefined && USAGE_KEY.test(key) && typeof value === "object" && value !== null && !Array.isArray(value)) {
         usage = value;
       }
     }
@@ -124,7 +137,7 @@ function addLlmCall(store: Store, call: LlmCall, interrupted = false): void {
   if (call.finishReason !== undefined) {
     totals.finishReasons[call.finishReason] = (totals.finishReasons[call.finishReason] ?? 0) + 1;
     if (OUT_OF_ROOM.test(call.finishReason)) totals.truncated++;
-    else if (WITHHELD.test(call.finishReason)) totals.blocked++;
+    else if (!UNSPECIFIED.test(call.finishReason) && WITHHELD.test(call.finishReason)) totals.blocked++;
   }
   if (interrupted) totals.interrupted++;
   else if (TOKEN_FIELDS.every((field) => call[field] === undefined)) totals.unrecognized++;
@@ -150,8 +163,12 @@ export function summarizeLlm(store: Store): { llm?: Record<string, unknown> } {
 }
 
 /** Passes the chunks through. Providers report running totals, so the largest figure seen is the final one. */
-async function* observeStream(store: Store | undefined, stream: AsyncIterable<unknown>, explicit: LlmCall): AsyncGenerator<unknown, void, undefined> {
-  const started = performance.now();
+async function* observeStream(
+  store: Store | undefined,
+  stream: AsyncIterable<unknown>,
+  explicit: LlmCall,
+  started: number,
+): AsyncGenerator<unknown, void, undefined> {
   const seen: LlmCall = {};
   let chunks = 0;
   let finished = false;
@@ -179,7 +196,8 @@ export function llm(response: unknown, explicit: LlmCall = {}): unknown {
   const store = als.getStore();
   const given = Object.fromEntries(Object.entries(explicit).filter(([, value]) => value !== undefined));
   if (typeof response === "object" && response !== null && Symbol.asyncIterator in response) {
-    return observeStream(store, response as AsyncIterable<unknown>, given);
+    // Capture start time when the stream is handed over, not when the async generator first advances.
+    return observeStream(store, response as AsyncIterable<unknown>, given, performance.now());
   }
   if (store) addLlmCall(store, { ...scanLlm(response), ...given });
   return response;

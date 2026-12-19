@@ -1,4 +1,4 @@
-import { AppError, type AppErrorOptions } from "./errors.js";
+import { AppError, type AppErrorOptions, DeadlineExceeded } from "./errors.js";
 
 /** What an upstream failure looked like, small enough to log. */
 export interface Upstream {
@@ -73,7 +73,15 @@ const GRPC_OUR_FAULT = new Set([3, 7, 11, 16]); // our request or our credential
 
 function classifyUpstream(e: Record<string, any>, { status, code }: Upstream): ExternalClassification {
   const errno = String(e.cause?.code ?? e.code ?? "");
-  if (e.name === "TimeoutError" || e.name === "AbortError" || TIMEOUT_CODES.has(errno) || status === 408 || status === 504) {
+  if (
+    e instanceof DeadlineExceeded ||
+    e.name === "DeadlineExceeded" ||
+    e.name === "TimeoutError" ||
+    e.name === "AbortError" ||
+    TIMEOUT_CODES.has(errno) ||
+    status === 408 ||
+    status === 504
+  ) {
     return { code: "deadline-exceeded", retryable: true };
   }
   if (status === 429) return { code: "resource-exhausted", severity: "WARNING", retryable: true };
@@ -93,6 +101,35 @@ function classifyUpstream(e: Record<string, any>, { status, code }: Upstream): E
   return { code: "internal" };
 }
 
+function readHeader(headers: unknown, name: string): string | undefined {
+  if (typeof headers !== "object" || headers === null) return undefined;
+  if (typeof (headers as { get?: unknown }).get === "function") {
+    const value = (headers as { get(name: string): unknown }).get(name);
+    return typeof value === "string" ? value : undefined;
+  }
+  const record = headers as Record<string, unknown>;
+  const target = name.toLowerCase();
+  const raw = record[name] ?? Object.entries(record).find(([key]) => key.toLowerCase() === target)?.[1];
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  return typeof first === "string" ? first : undefined;
+}
+
+function parseRetryAfterMs(headers: unknown): number | undefined {
+  const ms = readHeader(headers, "retry-after-ms")?.trim();
+  if (ms && /^\d+(?:\.\d+)?$/.test(ms)) {
+    const parsed = Number(ms);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const raw = readHeader(headers, "retry-after")?.trim();
+  if (!raw) return undefined;
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(raw)) {
+    const seconds = Number(raw);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : undefined;
+  }
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+}
+
 /**
  * Turns an upstream failure (an SDK error, fetch, axios, gRPC, or a non-ok fetch `Response`) into an
  * `ExternalError` with a code, severity and retryability. `classify` overrides that for provider-specific errors.
@@ -104,17 +141,14 @@ export function toExternalError<P extends string>(
 ): ExternalError<P> {
   const e = (typeof error === "object" && error !== null ? error : {}) as Record<string, any>;
   const headers = e.headers ?? e.response?.headers;
-  const header = (name: string): string | undefined =>
-    (typeof headers?.get === "function" ? headers.get(name) : headers?.[name]) ?? undefined;
   const status = [e.status, e.statusCode, e.response?.status].find((s): s is number => typeof s === "number");
-  const retryAfter = Number(header("retry-after"));
   const upstream: Upstream = {
     status,
-    // DOMException's numeric `code` is a legacy constant (TimeoutError is 23), not a gRPC status.
-    code: error instanceof DOMException ? undefined : (e.code ?? e.cause?.code ?? e.error?.code),
+    // DOMException's numeric `code` is a legacy constant (TimeoutError is 23), not a gRPC status; AppError's `code` is ours.
+    code: error instanceof DOMException || error instanceof AppError ? undefined : (e.code ?? e.cause?.code ?? e.error?.code),
     type: e.type ?? e.error?.error?.type ?? e.error?.type,
-    requestId: e.requestId ?? e.requestID ?? e.request_id ?? header("x-request-id") ?? header("request-id"),
-    retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined,
+    requestId: e.requestId ?? e.requestID ?? e.request_id ?? readHeader(headers, "x-request-id") ?? readHeader(headers, "request-id"),
+    retryAfterMs: parseRetryAfterMs(headers),
   };
   const detail = typeof e.message === "string" && e.message ? e.message : status ? `HTTP ${status}` : String(error);
   const external = new ExternalError(`${provider}: ${detail}`, provider, upstream, {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import dc from "node:diagnostics_channel";
 import { setColdStart } from "./core.js";
-import { authBlockingEvent, captureLogs, callableRequest, cloudEvent, httpExchange } from "./testing.js";
+import { authBlockingEvent, captureLogs, callableRequest, cloudEvent, httpExchange, scheduledEvent, taskRequest } from "./testing.js";
 import * as realLogger from "firebase-functions/logger";
 import {
   type CallableRequest,
@@ -13,8 +13,13 @@ import {
 } from "firebase-functions/v2/https";
 import type { CloudEvent } from "firebase-functions/v2";
 import { type MessagePublishedData, onMessagePublished } from "firebase-functions/v2/pubsub";
+import { onSchedule } from "firebase-functions/v2/scheduler";
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
 import { err, errAsync, ok, okAsync } from "neverthrow";
+import { parseError } from "./client.js";
 import { z } from "zod";
+import * as zm from "zod/mini";
+import { z as z3 } from "zod/v3";
 
 // Capture every log entry instead of printing it. Must run before ./index is loaded.
 const writes: Record<string, any>[] = [];
@@ -25,6 +30,7 @@ mock.module("firebase-functions/logger", () => ({
 const {
   AppError,
   configure,
+  DeadlineExceeded,
   defineError,
   fallback,
   firestoreIdempotency,
@@ -35,6 +41,7 @@ const {
   wrapCall,
   wrapEvent,
   wrapRequest,
+  wrapTask,
 } = await import("./index");
 
 const UserNotFound = defineError("UserNotFound", { code: "not-found", publicMessage: "見つかりません" });
@@ -56,6 +63,8 @@ beforeEach(() => {
     timeoutMarginMs: 1000,
     recordExternalCalls: true,
     secretPatterns: [],
+    secretKeys: [],
+    defaultAttrs: undefined,
     price: undefined,
     sink: undefined,
     actor: "security",
@@ -401,6 +410,37 @@ describe("wrapCall", () => {
     expect(writes[0].breadcrumbs).toHaveLength(50);
     expect(writes[0].breadcrumbs[0].message).toBe("d11");
   });
+
+  test("auth: 'required' rejects unauthenticated callers before validation, logs authz_fail, and narrows request.auth", async () => {
+    let ran = false;
+    const call = wrapCall(
+      IdInput,
+      (request) => {
+        ran = true;
+        const uid: string = request.auth.uid; // narrowed without non-null assertion
+        return okAsync({ uid, id: request.data.id });
+      },
+      { auth: "required" },
+    );
+    await expect(call(callableRequest({ id: 123 } as never))).rejects.toMatchObject({
+      code: "unauthenticated",
+      details: { reason: "Unauthenticated" },
+    });
+    expect(ran).toBe(false);
+    expect(writes[0]).toMatchObject({
+      severity: "WARNING",
+      errorName: "Unauthenticated",
+      errorCode: "unauthenticated",
+      securityEvent: "authz_fail",
+    });
+
+    await expect(call(callableRequest({ id: " ok " }, { uid: "u9" }))).resolves.toEqual({ uid: "u9", id: "ok" });
+    expect(ran).toBe(true);
+
+    const noSchema = wrapCall((request) => okAsync(request.auth.uid), { auth: "required" });
+    await expect(noSchema(callableRequest({}))).rejects.toMatchObject({ code: "unauthenticated" });
+    await expect(noSchema(callableRequest({}, { uid: "u7" }))).resolves.toBe("u7");
+  });
 });
 
 describe("logContext", () => {
@@ -435,6 +475,66 @@ describe("logContext", () => {
     logContext.set({ a: 1 });
     logContext.debug("x");
     expect(writes).toHaveLength(0);
+  });
+
+  test("span times sync, Result, Promise, and ResultAsync calls without breaking chains", async () => {
+    const value = await wrapCall(async () => {
+      const s = logContext.span("sync.ok", () => 42);
+      const rOk = logContext.span("result.ok", () => ok("hi"));
+      const rErr = logContext.span("result.err", () => err(new UserNotFound("missing")));
+      const pOk = await logContext.span("db.query", async () => {
+        await sleep(15);
+        return "rows";
+      });
+      await logContext
+        .span("db.query", async () => {
+          throw new Error("boom");
+        })
+        .catch(() => {});
+      const ra = await logContext
+        .span("firestore.get", () => okAsync(10))
+        .andThen((n) => okAsync(n + 5));
+      const raErr = await logContext.span("firestore.get", () => errAsync(new DbError("fail")));
+      let threw = false;
+      try {
+        logContext.span("sync.throw", () => {
+          throw new Error("sync boom");
+        });
+      } catch {
+        threw = true;
+      }
+      expect({ s, rOk: rOk.isOk(), rErr: rErr.isErr(), pOk, ra: ra.isOk() ? ra.value : null, raErr: raErr.isErr(), threw }).toEqual({
+        s: 42,
+        rOk: true,
+        rErr: true,
+        pOk: "rows",
+        ra: 15,
+        raErr: true,
+        threw: true,
+      });
+      return ok(s);
+    })(callRequest());
+
+    expect(value).toBe(42);
+    expect(writes[0].spans).toMatchObject({
+      "sync.ok": { calls: 1, totalMs: expect.any(Number), maxMs: expect.any(Number) },
+      "result.ok": { calls: 1 },
+      "result.err": { calls: 1, errors: 1 },
+      "db.query": { calls: 2, errors: 1 },
+      "firestore.get": { calls: 2, errors: 1 },
+      "sync.throw": { calls: 1, errors: 1 },
+    });
+    expect(writes[0].spans["sync.ok"].errors).toBeUndefined();
+    expect(writes[0].spans["db.query"].maxMs).toBeGreaterThanOrEqual(10);
+  });
+
+  test("span records on failed invocations, caps at 30 distinct names, and passes through outside a handler", async () => {
+    expect(logContext.span("outside", () => 123)).toBe(123);
+    await wrapCall(() => {
+      for (let i = 0; i < 40; i++) logContext.span(`s${i}`, () => i);
+      return errAsync(new DbError("failed"));
+    })(callRequest()).catch(() => {});
+    expect(Object.keys(writes[0].spans)).toHaveLength(30);
   });
 });
 
@@ -494,6 +594,22 @@ describe("wrapRequest", () => {
     })(httpRequest, res as unknown as Response);
     expect(res).toMatchObject({ statusCode: 201, body: { created: true } });
   });
+
+  test("Ok(undefined) responds 204 with no body, and copes with minimal response mocks", async () => {
+    const { req, res, sent } = httpExchange({ method: "DELETE", path: "/items/1" });
+    await wrapRequest(() => okAsync(undefined))(req, res);
+    expect(sent).toEqual({ status: 204 });
+    expect(res.headersSent).toBe(true);
+    expect(writes[0].httpRequest.status).toBe(204);
+
+    const minimalSend = { statusCode: 0, sent: undefined as unknown, headersSent: false, status(code: number) { this.statusCode = code; return this; }, send(body: unknown) { this.sent = body; this.headersSent = true; return this; } };
+    await wrapRequest(() => okAsync(undefined))(httpRequest, minimalSend as unknown as Response);
+    expect(minimalSend).toMatchObject({ statusCode: 204, sent: "", headersSent: true });
+
+    const minimalStatusOnly = { statusCode: 0, headersSent: false, status(code: number) { this.statusCode = code; return this; } };
+    await wrapRequest(() => okAsync(undefined))(httpRequest, minimalStatusOnly as unknown as Response);
+    expect(minimalStatusOnly.statusCode).toBe(204);
+  });
 });
 
 describe("wrapEvent", () => {
@@ -550,6 +666,142 @@ describe("with real triggers", () => {
     await fn.run({ id: "e1", type: "t", data: { message: { messageId: "m1" } } } as never);
     expect(writes[0]).toMatchObject({ severity: "INFO", eventId: "e1" });
   });
+
+  test("onSchedule(wrapEvent(fn)) runs and deduplicates by jobName:scheduleTime", async () => {
+    const seen = new Set<string>();
+    const store = {
+      async claim(key: string) {
+        if (seen.has(key)) return "done" as const;
+        seen.add(key);
+        return "claimed" as const;
+      },
+      async complete() {},
+      async release() {},
+    };
+    let runs = 0;
+    const fn = onSchedule(
+      "every 5 minutes",
+      wrapEvent(
+        () => {
+          runs++;
+          return okAsync(undefined);
+        },
+        { idempotency: store },
+      ),
+    );
+    const ev = scheduledEvent({ jobName: "projects/p/jobs/nightly", scheduleTime: "2026-12-19T00:00:00Z" });
+    await fn.run(ev);
+    await fn.run(ev);
+    expect(runs).toBe(1);
+    expect(writes[0]).toMatchObject({ severity: "INFO", jobName: "projects/p/jobs/nightly", scheduleTime: "2026-12-19T00:00:00Z" });
+    expect(writes[1]).toMatchObject({ severity: "INFO", duplicate: true });
+  });
+
+  test("wrapEvent supports custom idempotencyKey", async () => {
+    const seen = new Set<string>();
+    const store = {
+      async claim(key: string) {
+        if (seen.has(key)) return "done" as const;
+        seen.add(key);
+        return "claimed" as const;
+      },
+      async complete() {},
+      async release() {},
+    };
+    let runs = 0;
+    const handler = wrapEvent(
+      (event: CloudEvent<{ orderId: string }>) => {
+        runs++;
+        return okAsync(event.data.orderId);
+      },
+      { idempotency: store, idempotencyKey: (event) => `order:${event.data.orderId}` },
+    );
+    await handler(cloudEvent({ orderId: "o1" }, { id: "e1" }));
+    await handler(cloudEvent({ orderId: "o1" }, { id: "e2" }));
+    await handler(cloudEvent({ orderId: "o2" }, { id: "e3" }));
+    expect(runs).toBe(2);
+  });
+
+  test("wrapTask handles schema validation, HttpsError retryability, metadata, idempotency, and timeout", async () => {
+    const seen = new Set<string>();
+    const store = {
+      async claim(key: string) {
+        if (seen.has(key)) return "done" as const;
+        seen.add(key);
+        return "claimed" as const;
+      },
+      async complete() {},
+      async release() {},
+    };
+    let runs = 0;
+    const taskFn = onTaskDispatched(
+      wrapTask(
+        z.object({ orderId: z.string() }),
+        (req) => {
+          runs++;
+          if (req.data.orderId === "retry") return errAsync(new DbError("temp failure"));
+          if (req.data.orderId === "skip") return errAsync(new UserNotFound("no order"));
+          return okAsync(req.data.orderId);
+        },
+        { idempotency: store },
+      ),
+    );
+    await taskFn.run(taskRequest({ orderId: "o1" }, { id: "t1", queueName: "orders", retryCount: 1 }));
+    await taskFn.run(taskRequest({ orderId: "o1" }, { id: "t1", queueName: "orders", retryCount: 2 }));
+    expect(runs).toBe(1);
+    expect(writes[0]).toMatchObject({ severity: "INFO", taskId: "t1", queueName: "orders", retryCount: 1 });
+    expect(writes[1]).toMatchObject({ severity: "INFO", duplicate: true, taskId: "t1", retryCount: 2 });
+
+    // Invalid input is acknowledged (not retried)
+    await expect(taskFn.run(taskRequest({ orderId: 123 } as never, { id: "t-bad" }))).resolves.toBeUndefined();
+    expect(writes[2]).toMatchObject({ severity: "WARNING", errorName: "InvalidInput", taskId: "t-bad" });
+
+    // Non-retryable WARNING error is acknowledged
+    await expect(taskFn.run(taskRequest({ orderId: "skip" }, { id: "t-skip" }))).resolves.toBeUndefined();
+    expect(writes[3]).toMatchObject({ severity: "WARNING", errorName: "UserNotFound", taskId: "t-skip" });
+
+    // Retryable error is rethrown as HttpsError so Cloud Tasks retries without duplicate "Unhandled error" logs
+    await expect(taskFn.run(taskRequest({ orderId: "retry" }, { id: "t-retry" }))).rejects.toBeInstanceOf(HttpsError);
+    expect(writes[4]).toMatchObject({ severity: "ERROR", errorName: "DbError", taskId: "t-retry" });
+
+    // Custom idempotencyKey receives parsed data after schema validation
+    const keyedSeen = new Set<string>();
+    const keyedStore = {
+      async claim(key: string) {
+        if (keyedSeen.has(key)) return "done" as const;
+        keyedSeen.add(key);
+        return "claimed" as const;
+      },
+      async complete() {},
+      async release() {},
+    };
+    let keyedRuns = 0;
+    const keyed = wrapTask(
+      z.object({ key: z.string().trim() }),
+      () => {
+        keyedRuns++;
+        return okAsync(undefined);
+      },
+      { idempotency: keyedStore, idempotencyKey: (req) => `biz:${req.data.key}` },
+    );
+    await keyed(taskRequest({ key: " abc " }, { id: "k1" }));
+    await keyed(taskRequest({ key: "abc" }, { id: "k2" }));
+    expect(keyedRuns).toBe(1);
+
+    // Timeout guard applies to wrapTask
+    const slow = wrapTask(
+      async () => {
+        await sleep(300);
+        return ok(undefined);
+      },
+      { timeoutSeconds: 0.06, timeoutMarginMs: 20 },
+    );
+    await expect(slow(taskRequest({}, { id: "t-slow" }))).rejects.toBeInstanceOf(HttpsError);
+    expect(writes.at(-1)).toMatchObject({ errorName: "DeadlineExceeded", taskId: "t-slow" });
+
+    // onTaskDispatched checks handler.length === 2 for legacy 2-arg form; wrapper must take 1 arg
+    expect(keyed.length).toBe(1);
+  });
 });
 
 describe("log size and shape", () => {
@@ -586,6 +838,74 @@ describe("log size and shape", () => {
     expect(writes[0]).toMatchObject({ severity: "INFO", message: expect.stringMatching(/ok \d+ ms$/), authUid: "u1", httpRequest: { status: 200 } });
     expect(writes[0].truncatedBytes).toBeGreaterThan(100_000);
     expect(writes[0].k0).toBeUndefined();
+  });
+
+  test("an oversized event entry keeps eventId, eventType, securityEvents, duplicate and retries", async () => {
+    const big = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`k${i}`, "x".repeat(1500)]));
+    await wrapEvent(() => {
+      logContext.set({ ...big, duplicate: true, retries: [{ attempts: 2, outcome: "ok" }] });
+      logContext.security("sensitive_read");
+      return okAsync(undefined);
+    })({ id: "evt-big", type: "google.cloud.pubsub.topic.v1.messagePublished" });
+    const final = writes.at(-1);
+    expect(final?.truncatedBytes).toBeGreaterThan(100_000);
+    expect(final).toMatchObject({
+      eventId: "evt-big",
+      eventType: "google.cloud.pubsub.topic.v1.messagePublished",
+      securityEvents: ["sensitive_read"],
+      duplicate: true,
+      retries: [{ attempts: 2, outcome: "ok" }],
+    });
+  });
+
+  test("objects with throwing toJSON or getters never break the handler", async () => {
+    const badToJson = {
+      toJSON() {
+        throw new Error("toJSON boom");
+      },
+    };
+    const badGetter = { okField: "kept" } as Record<string, unknown>;
+    Object.defineProperty(badGetter, "broken", {
+      enumerable: true,
+      get() {
+        throw new Error("getter boom");
+      },
+    });
+    const badError = new Error("outer");
+    Object.defineProperty(badError, "broken", {
+      enumerable: true,
+      get() {
+        throw new Error("error getter boom");
+      },
+    });
+    await expect(
+      wrapCall(() => {
+        logContext.set({ badToJson, badGetter });
+        return okAsync("survived");
+      })(callRequest()),
+    ).resolves.toBe("survived");
+    expect(writes[0]).toMatchObject({ badToJson: "[Unserializable]", badGetter: { okField: "kept", broken: "[Unserializable]" } });
+
+    await expect(wrapCall(() => errAsync(new DbError("wrapped", { cause: badError })))(callRequest())).rejects.toMatchObject({
+      code: "internal",
+    });
+    expect(writes[1].cause).toMatchObject({ name: "Error", message: "outer", broken: "[Unserializable]" });
+  });
+
+  test("a toJSON that returns a new toJSON object stops at MAX_DEPTH instead of overflowing the stack", async () => {
+    const make = (n: number): { n: number; toJSON(): unknown } => ({
+      n,
+      toJSON: () => make(n + 1),
+    });
+    await expect(logOnce({ endless: make(0) })).resolves.toBe(1);
+    expect(JSON.stringify(writes[0].endless)).toContain("[Truncated]");
+  });
+
+  test("a huge raw message is bounded by SCAN_LIMIT before redaction", async () => {
+    const huge = `prefix ${"a".repeat(120_000)} tail`;
+    await wrapCall(() => errAsync(new DbError(huge)))(callRequest()).catch(() => {});
+    expect(writes[0].message.length).toBeLessThan(105_000);
+    expect(writes[0].truncatedBytes).toBeLessThan(110_000);
   });
 });
 
@@ -897,6 +1217,38 @@ describe("toExternalError", () => {
       retryable: true,
     });
   });
+
+  test("DeadlineExceeded thrown by fetch when logContext.signal aborts is classified as deadline-exceeded", () => {
+    const e = toExternalError("openai", new DeadlineExceeded("Stopped 1000 ms before the 60 s timeout"));
+    expect(e).toMatchObject({ code: "deadline-exceeded", severity: "ERROR", retryable: true });
+    expect(e.upstream.code).toBeUndefined();
+  });
+
+  test("empty, whitespace or negative Retry-After values are ignored", () => {
+    for (const value of ["", "   ", "-5"]) {
+      const e = toExternalError("partner", httpError(429, { headers: { "retry-after": value } }));
+      expect(e.upstream.retryAfterMs).toBeUndefined();
+    }
+  });
+
+  test("HTTP-date Retry-After and retry-after-ms headers are parsed", () => {
+    const future = new Date(Date.now() + 5000).toUTCString();
+    const fromFuture = toExternalError("partner", httpError(429, { headers: { "retry-after": future } }));
+    expect(fromFuture.upstream.retryAfterMs).toBeGreaterThan(2000);
+    expect(fromFuture.upstream.retryAfterMs).toBeLessThanOrEqual(6000);
+
+    const past = new Date(Date.now() - 5000).toUTCString();
+    const fromPast = toExternalError("partner", httpError(429, { headers: { "retry-after": past } }));
+    expect(fromPast.upstream.retryAfterMs).toBe(0);
+
+    const fromMs = toExternalError("openai", httpError(429, { headers: { "retry-after-ms": "250" } }));
+    expect(fromMs.upstream.retryAfterMs).toBe(250);
+  });
+
+  test("plain-object headers are read case-insensitively", () => {
+    const e = toExternalError("partner", httpError(429, { headers: { "Retry-After": "3", "X-Request-Id": "req_case" } }));
+    expect(e.upstream).toMatchObject({ status: 429, retryAfterMs: 3000, requestId: "req_case" });
+  });
 });
 
 describe("retry", () => {
@@ -1088,6 +1440,26 @@ describe("retry", () => {
       return okAsync(1);
     });
     expect(fine.isOk()).toBe(true);
+  });
+
+  test("http module requests to different ports in the Host header are different requests", async () => {
+    const send = (port: number, status: number) => {
+      const request = {
+        method: "GET",
+        protocol: "http:",
+        host: "127.0.0.1",
+        path: "/health",
+        getHeader: (name: string) => (name.toLowerCase() === "host" ? `127.0.0.1:${port}` : undefined),
+      };
+      publish("http.client.request.start", { request });
+      publish("http.client.response.finish", { request, response: { statusCode: status } });
+    };
+    const result = await retry(() => {
+      send(3001, 503);
+      send(3002, 200);
+      return okAsync(1);
+    });
+    expect(result.isOk()).toBe(true);
   });
 
   test("a nested retry() that had nothing to retry is not an internal retry of the outer one", async () => {
@@ -1427,6 +1799,7 @@ describe("idempotent events", () => {
           fn({
             get: async (r: { path: string }) => ({ exists: docs.has(r.path), data: () => docs.get(r.path) }),
             set: (r: { path: string }, data: Record<string, any>) => void docs.set(r.path, data),
+            delete: (r: { path: string }) => void docs.delete(r.path),
           }),
       };
       return { db: db as never, docs };
@@ -1443,10 +1816,61 @@ describe("idempotent events", () => {
       expect(await store.claim("k1", 1000)).toBe("in-flight");
       await store.complete("k1");
       expect(await store.claim("k1", 1000)).toBe("done");
-      await store.release("k1");
-      expect(await store.claim("k1", 5)).toBe("claimed");
+      await store.release("k1"); // must never delete a completed event
+      expect(await store.claim("k1", 1000)).toBe("done");
+      expect(await store.claim("k2", 5)).toBe("claimed");
       await sleep(20);
-      expect(await store.claim("k1", 1000)).toBe("claimed"); // the lease ran out: the first instance is presumed dead
+      expect(await store.claim("k2", 1000)).toBe("claimed"); // the lease ran out: the first instance is presumed dead
+      await store.release("k2");
+      expect(await store.claim("k2", 1000)).toBe("claimed");
+    });
+
+    test("a stale fencing token cannot release or overwrite another instance's lease or completion", async () => {
+      const { db } = fakeFirestore();
+      const store = firestoreIdempotency(db);
+      expect(await store.claim("k1", 5, "tok-a")).toBe("claimed");
+      await sleep(20);
+      // Instance B takes over after A's lease expired.
+      expect(await store.claim("k1", 1000, "tok-b")).toBe("claimed");
+      // Late release/complete from A must not disturb B's lease.
+      await store.release("k1", "tok-a");
+      expect(await store.claim("k1", 1000, "tok-c")).toBe("in-flight");
+      await store.complete("k1", "tok-a");
+      expect(await store.claim("k1", 1000, "tok-c")).toBe("in-flight");
+      // B completes; a late release from anyone must leave "done" intact.
+      await store.complete("k1", "tok-b");
+      await store.release("k1", "tok-b");
+      expect(await store.claim("k1", 1000, "tok-c")).toBe("done");
+    });
+
+    test("wrapEvent passes a fencing token so a timed-out attempt cannot erase a retry's completion", async () => {
+      const { db } = fakeFirestore();
+      const store = firestoreIdempotency(db);
+      let releaseFirst!: () => void;
+      const firstDone = new Promise<void>((resolve) => (releaseFirst = resolve));
+      let runs = 0;
+      const handler = wrapEvent(
+        async () => {
+          const run = ++runs;
+          if (run === 1) {
+            await firstDone;
+            throw new Error("late failure from first attempt");
+          }
+          return ok(undefined);
+        },
+        { idempotency: store, leaseMs: 10 },
+      );
+      const first = handler(delivery("race-1")).catch(() => {});
+      await sleep(25);
+      // Retry takes over and succeeds.
+      await handler(delivery("race-1"));
+      expect(runs).toBe(2);
+      // First attempt now fails and tries to release its claim.
+      releaseFirst();
+      await first;
+      // Redelivery must still be skipped as duplicate.
+      await handler(delivery("race-1"));
+      expect(runs).toBe(2);
     });
 
     test("the collection name is configurable", async () => {
@@ -1509,6 +1933,40 @@ describe("secret patterns", () => {
   test("extra patterns can be configured", async () => {
     configure({ secretPatterns: [/internal-\d{6}/] });
     expect(await logValue("ticket internal-123456")).toBe("ticket [REDACTED:custom]");
+  });
+
+  test("custom secretKeys redact matching keys (strings exact case-insensitive, regexes without lastIndex bugs)", async () => {
+    configure({ secretKeys: ["email", /my_?number/i, /custom_id/g] });
+    const result = await logValue({
+      email: "a@example.com",
+      Email: "b@example.com",
+      emailVerified: true,
+      nested: { myNumber: "123", my_number: "456" },
+      custom_id_1: "x",
+      custom_id_2: "y",
+    });
+    expect(result).toEqual({
+      email: "[REDACTED]",
+      Email: "[REDACTED]",
+      emailVerified: true,
+      nested: { myNumber: "[REDACTED]", my_number: "[REDACTED]" },
+      custom_id_1: "[REDACTED]",
+      custom_id_2: "[REDACTED]",
+    });
+  });
+
+  test("defaultAttrs apply to successes, failures and standalone audits, can be overridden, and are redacted", async () => {
+    configure({ defaultAttrs: { release: "rev-42", env: "prod", apiKey: "should-be-hidden" } });
+    await wrapCall(() => {
+      logContext.set({ env: "override" });
+      return okAsync(1);
+    })(callRequest());
+    await wrapCall(() => errAsync(new DbError("boom")))(callRequest()).catch(() => {});
+    logContext.audit("outside_event", { target: "cfg" });
+
+    expect(writes[0]).toMatchObject({ release: "rev-42", env: "override", apiKey: "[REDACTED]" });
+    expect(writes[1]).toMatchObject({ release: "rev-42", env: "prod", apiKey: "[REDACTED]" });
+    expect(writes[2]).toMatchObject({ auditEvent: "outside_event", release: "rev-42", env: "prod", apiKey: "[REDACTED]" });
   });
 });
 
@@ -1772,6 +2230,36 @@ describe("LLM calls", () => {
     expect(await record({ choices: [] })).toMatchObject({ calls: 1, unrecognized: 1 });
   });
 
+  test("does not mistake noCacheTokens for cachedTokens in Vercel AI SDK v6", async () => {
+    const llm = await record({
+      usage: {
+        inputTokens: 100,
+        inputTokenDetails: { noCacheTokens: 80, cacheReadTokens: 20, cacheWriteTokens: 10 },
+        outputTokens: 30,
+      },
+    });
+    expect(llm).toMatchObject({ inputTokens: 100, cachedTokens: 20, cacheWriteTokens: 10, outputTokens: 30 });
+  });
+
+  test("detects OpenAI Responses incomplete_details and Gemini promptFeedback.blockReason", async () => {
+    const one = async (response: unknown) => {
+      writes.length = 0;
+      return record(response);
+    };
+    expect(await one({ status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage: { input_tokens: 1, output_tokens: 1 } })).toMatchObject({ truncated: 1 });
+    expect(await one({ status: "incomplete", incomplete_details: { reason: "content_filter" }, usage: { input_tokens: 1, output_tokens: 1 } })).toMatchObject({ blocked: 1 });
+    expect(await one({ promptFeedback: { blockReason: "SAFETY" }, usageMetadata: { promptTokenCount: 1 } })).toMatchObject({ blocked: 1 });
+    const okFeedback = await one({ promptFeedback: { blockReason: "BLOCK_REASON_UNSPECIFIED" }, usageMetadata: { promptTokenCount: 1 } });
+    expect(okFeedback.blocked).toBeUndefined();
+  });
+
+  test("unrecognized LLM calls survive sampling", async () => {
+    configure({ successSampleRate: 0 });
+    await record({ choices: [] });
+    expect(writes).toHaveLength(1);
+    expect(writes[0].llm).toMatchObject({ unrecognized: 1 });
+  });
+
   test("numbers you pass win over what was read", async () => {
     await wrapCall(() => {
       logContext.llm({ model: "gpt-4o", usage: { prompt_tokens: 1, completion_tokens: 2 } }, { model: "my-alias", inputTokens: 40 });
@@ -1860,6 +2348,21 @@ describe("LLM calls", () => {
         })(callRequest()),
       ).rejects.toMatchObject({ code: "internal" });
       expect(writes[0].llm).toMatchObject({ calls: 1, inputTokens: 7, interrupted: 1 });
+    });
+
+    test("ttftMs starts when logContext.llm(stream) is called, not on first next()", async () => {
+      const fastStream = async function* () {
+        yield { model: "m", usage: { input_tokens: 1, output_tokens: 1 } };
+      };
+      await wrapCall(async () => {
+        const observed = logContext.llm(fastStream());
+        await sleep(30);
+        for await (const _chunk of observed) {
+          // consume
+        }
+        return ok(1);
+      })(callRequest());
+      expect(writes[0].llm.ttftMs).toBeGreaterThanOrEqual(20);
     });
 
     test("a consumer that stops early counts as interrupted", async () => {
@@ -2370,5 +2873,149 @@ describe("the context Error Reporting shows", () => {
     await wrapEvent((_event: unknown) => errAsync(new DbError("db down")))(cloudEvent({})).catch(() => {});
     expect(writes[0]).toMatchObject({ severity: "ERROR" });
     expect(writes[0].context).toBeUndefined();
+  });
+});
+
+describe("Standard Schema v1", () => {
+  test("accepts zod/mini schemas in wrapCall and wrapRequest", async () => {
+    const miniSchema = zm.object({ id: zm.string().check(zm.trim(), zm.minLength(1)) });
+    const call = wrapCall(miniSchema, (request) => okAsync(request.data.id));
+    await expect(call(callRequest({ id: "  mini " }))).resolves.toBe("mini");
+    await expect(call(callRequest({ id: "" }))).rejects.toMatchObject({
+      code: "invalid-argument",
+      details: { reason: "InvalidInput", issues: [expect.objectContaining({ path: ["id"] })] },
+    });
+
+    const { req, res, sent } = httpExchange({ method: "POST", path: "/mini", body: { id: " ok " } });
+    await wrapRequest(miniSchema, (r) => okAsync({ id: r.body.id }))(req, res);
+    expect(sent).toEqual({ status: 200, body: { id: "ok" } });
+  });
+
+  test("accepts zod/v3 schemas", async () => {
+    const v3Schema = z3.object({ count: z3.number().int().positive() });
+    const call = wrapCall(v3Schema, (request) => okAsync(request.data.count * 2));
+    await expect(call(callRequest({ count: 3 }))).resolves.toBe(6);
+    await expect(call(callRequest({ count: 0 }))).rejects.toMatchObject({
+      code: "invalid-argument",
+      details: { reason: "InvalidInput", issues: [expect.objectContaining({ path: ["count"] })] },
+    });
+  });
+
+  test("uses z.compile() fast path via ~standard.validate (sync path, not safeParseAsync)", async () => {
+    const compiled = z.compile(z.object({ id: z.string() }));
+    const seenAsync: (boolean | undefined)[] = [];
+    const origRun = compiled._zod.run;
+    compiled._zod.run = (payload, ctx) => {
+      seenAsync.push(ctx.async);
+      return origRun(payload, ctx);
+    };
+    const call = wrapCall(compiled, (request) => okAsync(request.data.id));
+    await expect(call(callRequest({ id: "fast" }))).resolves.toBe("fast");
+    expect(seenAsync).toEqual([false]);
+    await expect(call(callRequest({ id: 123 }))).rejects.toMatchObject({
+      code: "invalid-argument",
+      details: { reason: "InvalidInput", issues: [expect.objectContaining({ path: ["id"] })] },
+    });
+  });
+
+  test("supports async refinements in Zod schemas", async () => {
+    const schema = z.object({
+      name: z.string().refine(async (v) => v !== "reserved", "Name is reserved"),
+    });
+    const call = wrapCall(schema, (request) => okAsync(request.data.name));
+    await expect(call(callRequest({ name: "alice" }))).resolves.toBe("alice");
+    await expect(call(callRequest({ name: "reserved" }))).rejects.toMatchObject({
+      code: "invalid-argument",
+      details: { reason: "InvalidInput", issues: [expect.objectContaining({ path: ["name"], message: "Name is reserved" })] },
+    });
+  });
+
+  test("normalizes Standard Schema PathSegment objects and undefined paths for parseError", async () => {
+    const valibotLike = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "valibot-like",
+        validate: (value: unknown) => {
+          const obj = value as { address?: { zip?: unknown } };
+          if (typeof obj?.address?.zip === "string") return { value: { address: { zip: obj.address.zip } } };
+          return {
+            issues: [
+              { message: "Invalid zip", path: [{ key: "address" }, { key: "zip" }] },
+              { message: "Form invalid" },
+            ],
+          };
+        },
+        types: { input: { address: { zip: "" } }, output: { address: { zip: "" } } },
+      },
+    };
+    const call = wrapCall(valibotLike, (request) => okAsync(request.data.address.zip));
+    const thrown = await call(callRequest({})).catch((e: unknown) => e);
+    expect(thrown).toMatchObject({
+      code: "invalid-argument",
+      details: {
+        reason: "InvalidInput",
+        issues: [
+          { path: ["address", "zip"], message: "Invalid zip" },
+          { path: [], message: "Form invalid" },
+        ],
+      },
+    });
+    const parsed = parseError({ code: "functions/invalid-argument", message: "INVALID_ARGUMENT", details: (thrown as HttpsError).details });
+    expect(parsed.fieldErrors).toEqual({
+      "address.zip": ["Invalid zip"],
+      _form: ["Form invalid"],
+    });
+  });
+
+  test("supports callable Standard Schema validators (like ArkType)", async () => {
+    const arkLike = Object.assign(
+      (value: unknown) => value,
+      {
+        "~standard": {
+          version: 1 as const,
+          vendor: "arktype-like",
+          validate: (value: unknown) =>
+            typeof value === "object" && value !== null && "tag" in value && typeof (value as { tag: unknown }).tag === "string"
+              ? { value: value as { tag: string } }
+              : { issues: [{ message: "tag must be a string", path: ["tag"] }] },
+          types: { input: { tag: "" }, output: { tag: "" } },
+        },
+      },
+    );
+    const call = wrapCall(arkLike, (request) => okAsync(request.data.tag.toUpperCase()));
+    await expect(call(callRequest({ tag: "hi" }))).resolves.toBe("HI");
+    await expect(call(callRequest({ tag: 1 }))).rejects.toMatchObject({
+      code: "invalid-argument",
+      details: { reason: "InvalidInput", issues: [{ path: ["tag"], message: "tag must be a string" }] },
+    });
+
+    const { req, res, sent } = httpExchange({ method: "POST", path: "/ark", body: { tag: "ok" } });
+    await wrapRequest(arkLike, (r) => okAsync({ tag: r.body.tag }))(req, res);
+    expect(sent).toEqual({ status: 200, body: { tag: "ok" } });
+  });
+
+  test("infers distinct input and output types from transforming schemas", async () => {
+    const lengthSchema = z.string().transform((s) => s.length);
+    const call = wrapCall(lengthSchema, (request) => {
+      const n: number = request.data;
+      return okAsync(n + 1);
+    });
+    const req: CallableRequest<string> = callRequest("abcd");
+    await expect(call(req)).resolves.toBe(5);
+  });
+
+  test("falls back to safeParseAsync for legacy pre-Standard-Schema validators", async () => {
+    const legacy = {
+      safeParseAsync: async (value: unknown) =>
+        typeof value === "object" && value !== null && "id" in value && typeof (value as { id: unknown }).id === "string"
+          ? { success: true as const, data: value }
+          : { success: false as const, error: { issues: [{ path: ["id"], message: "Expected string" }] } },
+    };
+    const call = wrapCall(legacy as unknown as import("./schema.js").StandardSchemaV1, (request) => okAsync(request.data));
+    await expect(call(callRequest({ id: "legacy" }))).resolves.toEqual({ id: "legacy" });
+    await expect(call(callRequest({ id: 1 }))).rejects.toMatchObject({
+      code: "invalid-argument",
+      details: { reason: "InvalidInput", issues: [{ path: ["id"], message: "Expected string" }] },
+    });
   });
 });

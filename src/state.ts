@@ -19,6 +19,13 @@ export interface HttpInfo {
   status: (settled: Settled<unknown>) => number;
 }
 
+export interface SpanStats {
+  calls: number;
+  errors: number;
+  totalMs: number;
+  maxMs: number;
+}
+
 export interface Store {
   start: number;
   attrs: Record<string, unknown>;
@@ -33,6 +40,8 @@ export interface Store {
   deadlineAt?: number;
   /** Outgoing HTTP calls, by host. */
   calls: Map<string, HostStats>;
+  /** Custom sub-timers recorded via `logContext.span()`, by name. */
+  spans: Map<string, SpanStats>;
   /** What the LLM calls of this invocation used. */
   llm?: LlmTotals;
   /** The request this invocation answers, when it answers one. */

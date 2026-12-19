@@ -53,11 +53,13 @@ Projects that combine Firebase Functions with a Result type tend to rebuild the 
     - [`wrapCall` (function)](#wrapcall-function)
     - [`wrapRequest` (function)](#wraprequest-function)
     - [`wrapEvent` (function)](#wrapevent-function)
+    - [`wrapTask` (function)](#wraptask-function)
     - [`wrapBlocking` (function)](#wrapblocking-function)
   - [Errors](#errors)
     - [`defineError` (function)](#defineerror-function)
     - [`AppError` (class)](#apperror-class)
     - [`InvalidInput` (class)](#invalidinput-class)
+    - [`Unauthenticated` (class)](#unauthenticated-class)
     - [`DeadlineExceeded` (class)](#deadlineexceeded-class)
   - [Calling other services](#calling-other-services)
     - [`toExternalError` (function)](#toexternalerror-function)
@@ -72,6 +74,7 @@ Projects that combine Firebase Functions with a Result type tend to rebuild the 
     - [`logContext.security` (method)](#logcontextsecurity-method)
     - [`logContext.setActor` (method)](#logcontextsetactor-method)
     - [`logContext.llm` (method)](#logcontextllm-method)
+    - [`logContext.span` (method)](#logcontextspan-method)
     - [`logContext.signal` (property)](#logcontextsignal-property)
   - [Configuration](#configuration)
     - [`configure` (function)](#configure-function)
@@ -84,6 +87,8 @@ Projects that combine Firebase Functions with a Result type tend to rebuild the 
     - [`callableRequest` (function)](#callablerequest-function)
     - [`httpExchange` (function)](#httpexchange-function)
     - [`cloudEvent` (function)](#cloudevent-function)
+    - [`scheduledEvent` (function)](#scheduledevent-function)
+    - [`taskRequest` (function)](#taskrequest-function)
     - [`authBlockingEvent` (function)](#authblockingevent-function)
   - [In the app](#in-the-app)
     - [`parseError` (function)](#parseerror-function)
@@ -148,6 +153,7 @@ Projects that combine Firebase Functions with a Result type tend to rebuild the 
 - [Log cost](#log-cost)
 - [Redaction](#redaction)
 - [Limitations](#limitations)
+- [Upgrading from 0.2](#upgrading-from-02)
 - [Upgrading from 0.1](#upgrading-from-01)
 - [Development](#development)
 - [License](#license)
@@ -160,7 +166,7 @@ npm install resultlog
 
 [neverthrow](https://github.com/supermacro/neverthrow) comes with resultlog, which re-exports it: `import { ok, err, ResultAsync } from "resultlog"` is all a handler needs, and it works with pnpm and yarn as well. If you also import it from `neverthrow` yourself, both resolve to the same copy as long as your range overlaps `^8.2.0`.
 
-`firebase-functions` and `firebase-admin` are peer dependencies; a Functions project already has them, and npm installs the ones that are missing. `zod` is optional (see below).
+`firebase-functions` and `firebase-admin` are peer dependencies; a Functions project already has them, and npm installs the ones that are missing. Schema validation uses [Standard Schema v1](https://standardschema.dev/) with no schema dependency of its own.
 
 It ships as ESM and CommonJS with type declarations, and works with `module: nodenext` (the Firebase default), `bundler` and the older `node` resolution.
 
@@ -168,10 +174,10 @@ Requirements (a typical Functions project has most of them already):
 
 - Node.js 22+
 - `firebase-functions` 6 or 7 (the v2 API) and `firebase-admin`
-- `zod` 4: optional, needed only for the types of the schemas you pass
+- Any Standard Schema v1 validator (optional): Zod 4 (including `zod/mini`, `@zod/mini` and `z.compile()`), Zod 3.24+, Valibot, ArkType, …
 - TypeScript 5.4 or later
 
-The test suite passes against firebase-functions 7.4, 6.6 and 6.0, and against the lowest versions the peer ranges allow (firebase-admin 11.10, firebase-functions 6.0, zod 4.0). The type declarations need firebase-functions 7 unless `skipLibCheck` is on, because 6 doesn't export `Response` or `CallableResponse` from `firebase-functions/v2/https`.
+The test suite passes against firebase-functions 7.4, 6.6 and 6.0, and against the lowest versions the peer ranges allow (firebase-admin 11.10, firebase-functions 6.0), with Zod 4.6 (`zod`, `zod/mini`, `z.compile()`, and `zod/v3`). The type declarations need firebase-functions 7 unless `skipLibCheck` is on, because 6 doesn't export `Response` or `CallableResponse` from `firebase-functions/v2/https`.
 
 Entry points: `resultlog` (the server side), `resultlog/client` (for the app: no server-side imports), `resultlog/testing`, `resultlog/digest`, `resultlog/monitoring`, and the `resultlog` command (`digest` and `monitoring`).
 
@@ -216,17 +222,17 @@ resultlog exposes the following. The first group is `resultlog` itself, for the 
 
 **`resultlog`**
 
-- [`wrapCall`](#wrapcall-function), [`wrapRequest`](#wraprequest-function), [`wrapEvent`](#wrapevent-function) and [`wrapBlocking`](#wrapblocking-function) turn a handler that returns a `Result` into one a Firebase trigger accepts, and write the invocation's one log entry
-- [`defineError`](#defineerror-function) and [`AppError`](#apperror-class) make errors that keep their stack and know how to be logged, shown to the client and retried; [`InvalidInput`](#invalidinput-class) and [`DeadlineExceeded`](#deadlineexceeded-class) are the two the library raises itself
+- [`wrapCall`](#wrapcall-function), [`wrapRequest`](#wraprequest-function), [`wrapEvent`](#wrapevent-function), [`wrapTask`](#wraptask-function) and [`wrapBlocking`](#wrapblocking-function) turn a handler that returns a `Result` into one a Firebase trigger accepts, and write the invocation's one log entry
+- [`defineError`](#defineerror-function) and [`AppError`](#apperror-class) make errors that keep their stack and know how to be logged, shown to the client and retried; [`InvalidInput`](#invalidinput-class), [`Unauthenticated`](#unauthenticated-class) and [`DeadlineExceeded`](#deadlineexceeded-class) are the ones the library raises itself
 - [`toExternalError`](#toexternalerror-function) and [`ExternalError`](#externalerror-class) turn any upstream failure (Stripe, an AI provider, Firestore, fetch, axios) into one error model
 - [`retry`](#retry-function) and [`fallback`](#fallback-function) retry a call or try another provider, without stacking on retries that are already there
-- [`logContext`](#logging-inside-a-handler) adds to the invocation's entry: [`set`](#logcontextset-method), [`debug`](#logcontextdebug-method), [`error`](#logcontexterror-method), [`audit`](#logcontextaudit-method), [`security`](#logcontextsecurity-method), [`setActor`](#logcontextsetactor-method), [`llm`](#logcontextllm-method) and [`signal`](#logcontextsignal-property)
-- [`configure`](#configure-function) sets sampling, the timeout, redaction, the LLM price function, the actor policy and the sink
+- [`logContext`](#logging-inside-a-handler) adds to the invocation's entry: [`set`](#logcontextset-method), [`debug`](#logcontextdebug-method), [`error`](#logcontexterror-method), [`audit`](#logcontextaudit-method), [`security`](#logcontextsecurity-method), [`setActor`](#logcontextsetactor-method), [`llm`](#logcontextllm-method), [`span`](#logcontextspan-method) and [`signal`](#logcontextsignal-property)
+- [`configure`](#configure-function) sets sampling, the timeout, redaction, default attributes, the LLM price function, the actor policy and the sink
 - [`firestoreIdempotency`](#firestoreidempotency-function) keeps an event trigger from running twice for one event
 - [`fingerprint`](#fingerprint-function) names a kind of failure
 - [neverthrow](https://github.com/supermacro/neverthrow)'s own API is re-exported (`ok`, `err`, `okAsync`, `errAsync`, `Result`, `ResultAsync`, `Ok`, `Err`, `safeTry`, `fromPromise`, `fromSafePromise`, `fromThrowable`, `fromAsyncThrowable`), so one import line serves the handler and the `Result` it returns
 
-**`resultlog/testing`**: [`captureLogs`](#capturelogs-function), [`callableRequest`](#callablerequest-function), [`httpExchange`](#httpexchange-function), [`cloudEvent`](#cloudevent-function), [`authBlockingEvent`](#authblockingevent-function)
+**`resultlog/testing`**: [`captureLogs`](#capturelogs-function), [`callableRequest`](#callablerequest-function), [`httpExchange`](#httpexchange-function), [`cloudEvent`](#cloudevent-function), [`scheduledEvent`](#scheduledevent-function), [`taskRequest`](#taskrequest-function), [`authBlockingEvent`](#authblockingevent-function)
 
 **`resultlog/client`**: [`parseError`](#parseerror-function), [`parseErrorBody`](#parseerrorbody-function)
 
@@ -251,8 +257,9 @@ Wrap the handler, then pass it to the trigger as usual. Each adapter runs the ha
 | Adapter | Use with | Starting attributes | Ok | Err (WARNING) | Err (ERROR / CRITICAL) |
 |---|---|---|---|---|---|
 | `wrapCall([schema,] fn, options?)` | `onCall` | `authUid`, `httpRequest` | value returned to the client | throws `HttpsError(code, publicMessage, details)` | throws `HttpsError(code, publicMessage)`, no details |
-| `wrapRequest([schema,] fn, options?)` | `onRequest` | `httpRequest` (method, path) | `200` with the value as JSON | HTTP status for the code, body `{ error: { status, message, details } }` | same, without `details` |
+| `wrapRequest([schema,] fn, options?)` | `onRequest` | `httpRequest` (method, path) | `200` with the value as JSON (`204` with no body for `undefined`) | HTTP status for the code, body `{ error: { status, message, details } }` | same, without `details` |
 | `wrapEvent(fn, options?)` | Pub/Sub, Firestore, Scheduler, … | `eventId`, `eventType` | — | logged and acknowledged, unless the error is `retryable` | logged and rethrown (retried when retries are enabled), unless `retryable: false` |
+| `wrapTask([schema,] fn, options?)` | `onTaskDispatched` | `taskId`, `queueName`, `retryCount` | — | logged and acknowledged, unless the error is `retryable` | logged and rethrown as `HttpsError` |
 | `wrapBlocking(fn, options?)` | `beforeUserSignedIn`, `beforeUserCreated` | `eventId`, `eventType` | returned to Firebase (custom claims, …); an audit event `authn_login_success` (`user_created` for a sign-up) | throws `HttpsError`; the security event `authn_login_fail` | same, unless `failOpen: true` lets the sign-in through |
 
 **Handler options.** Every adapter takes them as its last argument:
@@ -270,7 +277,7 @@ interface HandlerOptions {
 
 #### `wrapCall` (function)
 
-For `onCall`. An `Ok` value goes back to the client. An `Err` becomes an `HttpsError` with the error's `code` and `publicMessage`, and, for WARNING errors, `details` that carry `reason` (the error's name) so the app can tell apart errors that share a code. With a zod schema, `request.data` is parsed with `safeParseAsync` before `fn` runs, and its type comes from the schema.
+For `onCall`. An `Ok` value goes back to the client. An `Err` becomes an `HttpsError` with the error's `code` and `publicMessage`, and, for WARNING errors, `details` that carry `reason` (the error's name) so the app can tell apart errors that share a code. With a Standard Schema v1 schema (Zod, `zod/mini`, `z.compile()`, Valibot, ArkType, …), `request.data` is validated via `~standard.validate` before `fn` runs (keeping Zod's synchronous compiled fast path intact), and its type comes from the schema.
 
 **Signature:**
 
@@ -280,11 +287,11 @@ function wrapCall<T>(
   options?: HandlerOptions,
 ): (request: CallableRequest, response?: CallableResponse) => Promise<T>;
 
-function wrapCall<S extends ZodType, T>(
+function wrapCall<S extends StandardSchemaV1, T>(
   schema: S,
-  fn: (request: CallableRequest<output<S>>, response?: CallableResponse) => Outcome<T>,
+  fn: (request: CallableRequest<SchemaOutput<S>>, response?: CallableResponse) => Outcome<T>,
   options?: HandlerOptions,
-): (request: CallableRequest<input<S>>, response?: CallableResponse) => Promise<T>;
+): (request: CallableRequest<SchemaInput<S>>, response?: CallableResponse) => Promise<T>;
 ```
 
 **Example:**
@@ -305,7 +312,8 @@ export const reserve = onCall(
 );
 ```
 
-- Invalid input becomes an [`InvalidInput`](#invalidinput-class) error (`invalid-argument`, WARNING) and `fn` is not called. zod's `issues` go to the log and to the client as `details.issues`, so a form can show a message per field ([`parseError`](#parseerror-function) turns them into `fieldErrors`). Without a schema, `request.data` is `unknown`.
+- Invalid input becomes an [`InvalidInput`](#invalidinput-class) error (`invalid-argument`, WARNING) and `fn` is not called. The validation `issues` go to the log and to the client as `details.issues`, so a form can show a message per field ([`parseError`](#parseerror-function) turns them into `fieldErrors`). Without a schema, `request.data` is `unknown`.
+- Pass `{ auth: "required" }` to reject unauthenticated callers before input validation with [`Unauthenticated`](#unauthenticated-class) (recording `securityEvent: "authz_fail"`) and narrow `request.auth` to non-null inside `fn`.
 - Firebase client SDKs send `undefined` properties as `null`, so declare optional fields with `.nullish()`, not `.optional()`.
 - `response` is `onCall`'s streaming response: `(request, response) => { response?.sendChunk(part); … }`.
 - The entry starts with `authUid`, the caller's `actor` (see [Who made the call](#who-made-the-call)) and an `httpRequest` with the status the client receives.
@@ -316,7 +324,7 @@ export const reserve = onCall(
 
 #### `wrapRequest` (function)
 
-For `onRequest`. An `Ok` value is sent as `200` JSON. An `Err` is sent with the HTTP status of its code and a body shaped like a callable's error: `{ error: { status, message, details } }`. With a schema, `req.body` is parsed and typed. If the handler has already answered (`res.headersSent`), nothing more is sent, and the entry records the status it sent.
+For `onRequest`. An `Ok` value is sent as `200` JSON (or `204` with no body when the value is `undefined`). An `Err` is sent with the HTTP status of its code and a body shaped like a callable's error: `{ error: { status, message, details } }`. With a schema, `req.body` is parsed and typed. If the handler has already answered (`res.headersSent`), nothing more is sent, and the entry records the status it sent.
 
 **Signature:**
 
@@ -326,9 +334,9 @@ function wrapRequest<T>(
   options?: HandlerOptions,
 ): (req: Request, res: Response) => Promise<void>;
 
-function wrapRequest<S extends ZodType, T>(
+function wrapRequest<S extends StandardSchemaV1, T>(
   schema: S,
-  fn: (req: Request & { body: output<S> }, res: Response) => Outcome<T>,
+  fn: (req: Request & { body: SchemaOutput<S> }, res: Response) => Outcome<T>,
   options?: HandlerOptions,
 ): (req: Request, res: Response) => Promise<void>;
 ```
@@ -364,11 +372,13 @@ function wrapEvent<E>(
   options?: EventOptions,
 ): (event: E) => Promise<void>;
 
-interface EventOptions extends HandlerOptions {
+interface EventOptions<E = unknown> extends HandlerOptions {
   /** Acknowledge (log as WARNING, skip `fn`) events whose CloudEvent `time` is older than this. */
   maxEventAgeMs?: number;
   /** Skip events that were processed already. See `firestoreIdempotency`. */
   idempotency?: IdempotencyStore;
+  /** Custom idempotency key (defaults to `event.id`, or `jobName:scheduleTime` for `onSchedule`). */
+  idempotencyKey?: (event: E) => string | undefined;
   /** How long a claim blocks redeliveries. Default: the timeout plus 60 s (540 s without a configured timeout). */
   leaseMs?: number;
 }
@@ -391,7 +401,51 @@ export const onOrder = onMessagePublished(
 
 - The event type is not inferred through the generic trigger functions. Annotate it as above, or pass the trigger's type argument: `onMessagePublished<Order>("orders", wrapEvent((event) => …))`. Event payloads are not validated for you; parse them with zod inside the handler.
 - `maxEventAgeMs` ends a retry storm: with retries enabled, Cloud Functions (2nd gen) keeps retrying a failing event for up to 24 hours. An event older than the limit is acknowledged without running `fn` and logged as an `EventTooOld` WARNING.
-- `idempotency` makes the handler run once per event; see [`firestoreIdempotency`](#firestoreidempotency-function).
+- `idempotency` makes the handler run once per event; see [`firestoreIdempotency`](#firestoreidempotency-function). With `onSchedule`, it defaults to `jobName:scheduleTime`, or pass `idempotencyKey` to choose your own key.
+
+[⬆️ Back to top](#table-of-contents)
+
+---
+
+#### `wrapTask` (function)
+
+For Cloud Tasks (`onTaskDispatched`). Records `taskId`, `queueName`, `retryCount`, and optional execution metadata. A `retryable` error is rethrown as `HttpsError` so Cloud Tasks retries without Firebase logging a duplicate `"Unhandled error"`; non-retryable errors (including `InvalidInput`) are acknowledged.
+
+**Signature:**
+
+```ts
+function wrapTask<T>(
+  fn: (request: TaskRequest<unknown>) => Outcome<T>,
+  options?: TaskOptions<unknown>,
+): (request: TaskRequest<unknown>) => Promise<void>;
+
+function wrapTask<S extends StandardSchemaV1, T>(
+  schema: S,
+  fn: (request: TaskRequest<SchemaOutput<S>>) => Outcome<T>,
+  options?: TaskOptions<SchemaOutput<S>>,
+): (request: TaskRequest<SchemaInput<S>>) => Promise<void>;
+
+interface TaskOptions<T = unknown> extends HandlerOptions {
+  idempotency?: IdempotencyStore;
+  idempotencyKey?: (request: TaskRequest<T>) => string | undefined;
+  leaseMs?: number;
+}
+```
+
+**Example:**
+
+```ts
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { z } from "zod";
+import { wrapTask } from "resultlog";
+
+export const sendReceipt = onTaskDispatched(
+  wrapTask(z.object({ orderId: z.string() }), (request) => emailReceipt(request.data.orderId)),
+);
+```
+
+- Always returns a 1-argument function so `onTaskDispatched` never treats it as the legacy `(data, context)` form.
+- Without a custom `idempotencyKey`, deduplication uses `request.id` before running schema validation; with `idempotencyKey`, it runs after validation so you can derive keys from the typed payload.
 
 [⬆️ Back to top](#table-of-contents)
 
@@ -557,6 +611,28 @@ await expect(reserve(callableRequest({ sku: 1 }, { uid: "u1" }))).rejects.toMatc
   code: "invalid-argument",
   details: { reason: "InvalidInput", issues: [{ path: ["sku"] }] },
 });
+```
+
+[⬆️ Back to top](#table-of-contents)
+
+---
+
+#### `Unauthenticated` (class)
+
+Raised by [`wrapCall`](#wrapcall-function) with `{ auth: "required" }` when the caller is not signed in: `unauthenticated`, WARNING, and `securityEvent: "authz_fail"`.
+
+**Signature:**
+
+```ts
+class Unauthenticated extends AppError {} // code: "unauthenticated", securityEvent: "authz_fail"
+```
+
+**Example:**
+
+```ts
+import { err, ok, Unauthenticated } from "resultlog";
+
+const requireUser = (uid?: string) => (uid ? ok(uid) : err(new Unauthenticated("no auth context")));
 ```
 
 [⬆️ Back to top](#table-of-contents)
@@ -924,6 +1000,29 @@ How the numbers are read, what counts as cut off or withheld, and how to price a
 
 ---
 
+#### `logContext.span` (method)
+
+Times a sync, `Promise`, `Result`, or `ResultAsync` operation and aggregates it under `spans` in the invocation's single entry without writing an extra log line. Useful for Firestore/gRPC calls or CPU work that outgoing HTTP observation cannot see.
+
+**Signature:**
+
+```ts
+logContext.span<T>(name: string, fn: () => T): T;
+```
+
+**Example:**
+
+```ts
+import { logContext } from "resultlog";
+
+const user = await logContext.span("firestore.getUser", () => findUser(id));
+// → "spans": { "firestore.getUser": { "calls": 1, "totalMs": 42, "maxMs": 42 } }
+```
+
+[⬆️ Back to top](#table-of-contents)
+
+---
+
 #### `logContext.signal` (property)
 
 An `AbortSignal` that aborts when the [timeout guard](#timeouts) is about to cut the invocation off. The handler itself can't be cancelled, so pass the signal to the calls that can stop. Undefined outside a wrapped handler.
@@ -969,6 +1068,10 @@ interface LogOptions {
   recordExternalCalls?: boolean;
   /** Patterns to redact besides the built-in ones; matches become "[REDACTED:custom]". */
   secretPatterns?: RegExp[];
+  /** Extra key names (case-insensitive exact match) or regexes to redact as "[REDACTED]". */
+  secretKeys?: (string | RegExp)[];
+  /** Default attributes attached to every entry (e.g. `{ release: process.env.K_REVISION }`). */
+  defaultAttrs?: Record<string, unknown>;
   /** Prices one LLM call, in any unit; the sum is `llm.cost`. Return undefined for a call you can't price. */
   price?: (call: LlmCall) => number | undefined;
   /** "security" (default): the actor on audit and security entries. "all": on every entry. */
@@ -1192,6 +1295,48 @@ function cloudEvent<T>(data: T, options?: Partial<CloudEvent<T>>): CloudEvent<T>
 const handler = wrapEvent((event: CloudEvent<{ id: string }>) => processOrder(event.data.id));
 await handler(cloudEvent({ id: "o1" }, { id: "evt-1" }));
 await handler(cloudEvent({ id: "o1" }, { id: "evt-1" })); // the same id again: a redelivery
+```
+
+[⬆️ Back to top](#table-of-contents)
+
+---
+
+#### `scheduledEvent` (function)
+
+Builds a `ScheduledEvent` for testing `wrapEvent` with `onSchedule`.
+
+**Signature:**
+
+```ts
+function scheduledEvent(options?: { jobName?: string; scheduleTime?: string }): ScheduledEvent;
+```
+
+**Example:**
+
+```ts
+const event = scheduledEvent({ scheduleTime: "2026-12-19T00:00:00Z" });
+await handler(event);
+```
+
+[⬆️ Back to top](#table-of-contents)
+
+---
+
+#### `taskRequest` (function)
+
+Builds a Cloud Tasks `Request` for testing `wrapTask` with `onTaskDispatched`.
+
+**Signature:**
+
+```ts
+function taskRequest<T = unknown>(data?: T, options?: Partial<Omit<TaskRequest<T>, "data">>): TaskRequest<T>;
+```
+
+**Example:**
+
+```ts
+const req = taskRequest({ orderId: "o1" }, { id: "task-1", queueName: "orders", retryCount: 1 });
+await handler(req);
 ```
 
 [⬆️ Back to top](#table-of-contents)
@@ -1474,6 +1619,7 @@ resultlog digest [file] [options]
   --pseudonymize           Replace uids, IP addresses and user agents with pseudonyms
   --admins uid1,uid2       Uids allowed to change permissions and accounts; a change by anyone else is a high finding
   --threshold rule=N       Change the threshold of a detection rule (repeatable)
+  --fail-on LEVEL          Exit 1 when a finding meets or exceeds info|low|medium|high
 ```
 
 **Example:**
@@ -1998,7 +2144,7 @@ resource.type="cloud_run_revision" AND httpRequest.status>=500
 resource.type="cloud_run_revision" AND jsonPayload.securityEvent="authn_token_reuse"
 
 # A permission or account change
-resource.type="cloud_run_revision" AND jsonPayload.auditEvent=~"^(authz_(change|admin)|privilege_|user_(created|updated|archived|deleted))"
+resource.type="cloud_run_revision" AND jsonPayload.auditEvent=~"^(authz_(change|admin)|privilege_|user_(created|updated|archived|deleted))" AND NOT jsonPayload.eventType:"beforeCreate"
 
 # A function cut off by its timeout
 resource.type="cloud_run_revision" AND jsonPayload.errorName="DeadlineExceeded"
@@ -2358,7 +2504,18 @@ One thing is cut down in an error, wherever it is in the cause chain: a field th
 - When `wrapEvent` rethrows, the Functions runtime may log the error again, so Error Reporting can count it twice.
 - The timeout guard answers for a slow invocation but can't stop its code. Pass `logContext.signal` to the calls that can be cancelled.
 - A stack trace survives only if what you return or throw is an `Error`. Return `AppError` subclasses, not strings.
-- The fields resultlog writes (`actor`, `auditEvent`, `auditEvents`, `securityEvent`, `securityEvents`, `httpRequest`, `context`, `errorName`, `errorCode`, `fingerprint`, `publicMessage`, `retryable`, `durationMs`, `breadcrumbs`, `cause`, `sampleRate`, `handledErrors`, `retries`, `external`, `llm`, `coldStart`, `duplicate`, `provider`, `upstream`) replace attributes with the same name.
+- The fields resultlog writes (`actor`, `auditEvent`, `auditEvents`, `securityEvent`, `securityEvents`, `httpRequest`, `context`, `errorName`, `errorCode`, `fingerprint`, `publicMessage`, `retryable`, `durationMs`, `breadcrumbs`, `cause`, `sampleRate`, `handledErrors`, `retries`, `external`, `spans`, `llm`, `coldStart`, `duplicate`, `taskId`, `queueName`, `retryCount`, `provider`, `upstream`) replace attributes with the same name.
+
+## Upgrading from 0.2
+
+0.3.0 adds Standard Schema v1 support, Cloud Tasks / Scheduler helpers, `auth: "required"`, `logContext.span`, digest and configuration enhancements, and several reliability and security fixes.
+
+- **Standard Schema v1 (no `zod` peer dependency).** `zod` is no longer a peer dependency. Pass any Standard Schema v1 validator directly: Zod 4 (`zod`, `zod/mini`, `@zod/mini`, `z.compile()`), Zod 3.24+ (`zod/v3`), Valibot, ArkType, and others. Validation runs through `~standard.validate`, keeping Zod's synchronous compiled fast path intact.
+- **`wrapRequest` returns `204 No Content` for `ok(undefined)`.** Previously `res.status(200).json(undefined)` sent an empty body with a JSON content type. `httpRequest.status` is now `204`.
+- **`beforeUserCreated` sign-ups are excluded from privilege-change alerts.** `auditEvent` remains `"user_created"`, while the `permission-changes` alert, README console recipes, and `digest` `privilege-change` rules exclude `beforeCreate` entries. Re-generate and update existing Cloud Monitoring policies with `resultlog monitoring` if you use them.
+- **`firestoreIdempotency` uses fencing tokens.** `complete` and `release` now run in a transaction and ignore stale tokens or completed (`"done"`) events so a timed-out instance cannot erase another instance's lease or completion.
+- **New APIs and options.** `wrapTask` (`onTaskDispatched`), `idempotencyKey` and `onSchedule` default deduplication on `wrapEvent`, `auth: "required"` on `wrapCall` with `Unauthenticated`, `logContext.span()`, `configure({ secretKeys, defaultAttrs })`, `scheduledEvent()` and `taskRequest()` in `resultlog/testing`, `digest` service `errors`/`warnings`/`errorRate`, `reasoningTokens`/`cacheWriteTokens`, and `spans` aggregation, plus `--fail-on` on `resultlog digest`.
+- **Fixes.** Defensive sanitization and recursion depth guards in `output.ts` plus complete `KEY_FIELDS` (`eventId`, `eventType`, `securityEvents`, `duplicate`, `retries`, `spans`, `taskId`, `queueName`, `retryCount`); `DeadlineExceeded` classification, case-insensitive headers, `retry-after-ms` and HTTP-date `Retry-After` parsing in `toExternalError`; `noCacheTokens`, `incomplete_details`, `blockReason`, and `ttftMs` timing in `llm.ts`; `unrecognized` LLM calls kept during sampling; custom `--prefix` / `--project` and `ALIGN_DELTA` + `REDUCE_PERCENTILE` latency charts in `monitoring.ts`; port-aware `origin` in `calls.ts`; `audit.details` pseudonymization, LLM rounding, finite `sampleRate`, and partial-timestamp windowing in `digest.ts`.
 
 ## Upgrading from 0.1
 

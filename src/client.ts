@@ -16,7 +16,7 @@ export interface ClientError {
   message: string;
   /** Whatever else the server sent in `details`. */
   details: Record<string, unknown>;
-  /** What zod objected to, from `InvalidInput`. */
+  /** Validation issues from `InvalidInput` (e.g. Zod or another Standard Schema v1 library). */
   issues: ClientIssue[];
   /** The same, as messages per field ("address.zip"), for a form. Errors about the form as a whole are under "_form". */
   fieldErrors: Record<string, string[]>;

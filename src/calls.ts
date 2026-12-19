@@ -153,9 +153,10 @@ export function watchRequests(): void {
   on("undici:request:headers", ({ request, response }) => requestEnded(request, response.statusCode));
   on("undici:request:error", ({ request }) => requestEnded(request));
   // The Host header carries the port when it isn't the default, which matches what fetch reports.
-  on("http.client.request.start", ({ request: r }) =>
-    requestStarted(r, r.method, `${r.protocol}//${r.host}`, String(r.getHeader?.("host") ?? r.host), r.path),
-  );
+  on("http.client.request.start", ({ request: r }) => {
+    const host = String(r.getHeader?.("host") ?? r.host);
+    requestStarted(r, r.method, `${r.protocol}//${host}`, host, r.path);
+  });
   on("http.client.response.finish", ({ request, response }) => requestEnded(request, response.statusCode));
   on("http.client.request.error", ({ request }) => requestEnded(request));
 }

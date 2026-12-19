@@ -63,7 +63,7 @@ export async function settle<T>(
   const controller = new AbortController();
   const store: Store = {
     start,
-    attrs: { ...attrs },
+    attrs: { ...settings.defaultAttrs, ...attrs },
     crumbs: [],
     actor: { ...actor },
     auditEvents: [],
@@ -71,6 +71,7 @@ export async function settle<T>(
     signal: controller.signal,
     deadlineAt: guardMs === undefined ? undefined : start + guardMs,
     calls: new Map(),
+    spans: new Map(),
     http,
   };
   if (coldStart) {
@@ -146,6 +147,23 @@ function reportContextOf(store: Store, request: ReturnType<typeof httpRequestOf>
   return { context: { user, httpRequest } };
 }
 
+function summarizeSpans(store: Store): { spans?: Record<string, unknown> } {
+  if (store.spans.size === 0) return {};
+  return {
+    spans: Object.fromEntries(
+      [...store.spans].map(([name, stats]) => [
+        name,
+        {
+          calls: stats.calls,
+          ...(stats.errors > 0 ? { errors: stats.errors } : {}),
+          totalMs: Math.round(stats.totalMs),
+          maxMs: Math.round(stats.maxMs),
+        },
+      ]),
+    ),
+  };
+}
+
 /** Writes the invocation's single entry, unless a successful run is sampled away. */
 function finish(store: Store, settled: Settled<unknown>, defaults: Defaults): void {
   const durationMs = Math.round(performance.now() - store.start);
@@ -153,6 +171,7 @@ function finish(store: Store, settled: Settled<unknown>, defaults: Defaults): vo
   const secured = store.securityEvents.length > 0;
   const labels: Record<string, string> = audited ? { audit: "true" } : {};
   const external = summarizeCalls(store);
+  const spans = summarizeSpans(store);
   /** The entries that say who: audit and security entries always, every entry when asked. */
   const showsActor = (securityEvent?: string) => audited || secured || securityEvent !== undefined || settings.actor === "all";
   const trailOf = (securityEvent?: string) => ({
@@ -170,7 +189,7 @@ function finish(store: Store, settled: Settled<unknown>, defaults: Defaults): vo
       "retries" in store.attrs || // it retried, something inside retried, or it wanted to and could not: worth seeing every time
       "coldStart" in store.attrs ||
       store.attrs.duplicate === true ||
-      (store.llm !== undefined && store.llm.truncated + store.llm.blocked + store.llm.interrupted > 0);
+      (store.llm !== undefined && store.llm.truncated + store.llm.blocked + store.llm.interrupted + store.llm.unrecognized > 0);
     const rate = settings.successSampleRate;
     if (!alwaysKept && Math.random() >= rate) return;
     const sampleRate = !alwaysKept && rate < 1 ? { sampleRate: rate } : {};
@@ -178,7 +197,7 @@ function finish(store: Store, settled: Settled<unknown>, defaults: Defaults): vo
     emit(
       "INFO",
       okMessage(durationMs),
-      { ...store.attrs, ...trailOf(), ...external, ...summarizeLlm(store), ...(httpRequest ? { httpRequest } : {}), durationMs, ...sampleRate },
+      { ...store.attrs, ...trailOf(), ...external, ...spans, ...summarizeLlm(store), ...(httpRequest ? { httpRequest } : {}), durationMs, ...sampleRate },
       audited ? { [LABELS]: labels } : {},
     );
     return;
@@ -198,6 +217,7 @@ function finish(store: Store, settled: Settled<unknown>, defaults: Defaults): vo
     ...e.context,
     ...trailOf(securityEvent),
     ...external,
+    ...spans,
     ...summarizeLlm(store),
     ...(securityEvent ? { securityEvent } : {}),
     ...(httpRequest ? { httpRequest } : {}),

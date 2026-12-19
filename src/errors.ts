@@ -63,7 +63,10 @@ export function defineError<N extends string>(name: N, defaults: Omit<AppErrorOp
   };
 }
 
-/** Raised when a zod schema rejects the input. Its `issues` reach the client in `details`. */
+/** Raised by `wrapCall(..., { auth: "required" })` when the caller is not signed in. */
+export class Unauthenticated extends defineError("Unauthenticated", { code: "unauthenticated" }) {}
+
+/** Raised when a schema rejects the input. Its `issues` reach the client in `details`. */
 export class InvalidInput extends defineError("InvalidInput", { code: "invalid-argument", securityEvent: "input_validation_fail" }) {}
 
 export class EventTooOld extends defineError("EventTooOld", { code: "deadline-exceeded", severity: "WARNING" }) {}

@@ -18,6 +18,16 @@ export interface LogOptions {
   /** Further secret patterns to redact, on top of the built-in ones. */
   secretPatterns?: RegExp[];
   /**
+   * Further key names (case-insensitive exact match) or regexes to redact as `"[REDACTED]"`, on top of the built-in
+   * secret keys. Matches take precedence over token-count exemptions.
+   */
+  secretKeys?: (string | RegExp)[];
+  /**
+   * Attributes attached to every entry by default (e.g. `{ release: process.env.K_REVISION }`). Invocation attributes
+   * and `logContext.set()` override them.
+   */
+  defaultAttrs?: Record<string, unknown>;
+  /**
    * Prices one LLM call, in whatever unit you like, for `llm.cost` in the entry. resultlog ships no price list: prices
    * change, and yours may differ. Return undefined for a call you can't price.
    */
@@ -60,13 +70,21 @@ export const settings = {
   price: undefined as LogOptions["price"],
   /** `LogOptions.secretPatterns`, compiled to global regular expressions. */
   secretPatterns: [] as RegExp[],
+  /** `LogOptions.secretKeys`, strings lowercased and regexes stripped of stateful flags (`g`/`y`). */
+  secretKeys: [] as (string | RegExp)[],
+  defaultAttrs: undefined as Record<string, unknown> | undefined,
   sink: undefined as LogOptions["sink"],
   actor: "security" as "security" | "all",
   proxyHops: 1 as number | undefined,
 };
 
 /** Sets process-wide logging options. Call it once when the module loads. */
-export function configure({ secretPatterns, ...rest }: LogOptions): void {
+export function configure({ secretPatterns, secretKeys, ...rest }: LogOptions): void {
   Object.assign(settings, rest);
   if (secretPatterns) settings.secretPatterns = secretPatterns.map((p) => (p.global ? p : new RegExp(p.source, `${p.flags}g`)));
+  if (secretKeys) {
+    settings.secretKeys = secretKeys.map((key) =>
+      typeof key === "string" ? key.toLowerCase() : new RegExp(key.source, key.flags.replace(/[gy]/g, "")),
+    );
+  }
 }

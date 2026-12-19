@@ -80,7 +80,10 @@ export interface Digest {
     name: string;
     invocations: number;
     failures: number;
+    errors: number;
+    warnings: number;
     failureRate: number;
+    errorRate: number;
     p50Ms?: number;
     p95Ms?: number;
     coldStarts: number;
@@ -116,11 +119,21 @@ export interface Digest {
     avgMs: number;
     maxMs: number;
   }[];
+  spans?: {
+    name: string;
+    calls: number;
+    errors: number;
+    totalMs: number;
+    avgMs: number;
+    maxMs: number;
+  }[];
   llm?: {
     calls: number;
     inputTokens: number;
     outputTokens: number;
     cachedTokens: number;
+    cacheWriteTokens: number;
+    reasoningTokens: number;
     cost?: number;
     models: Record<string, { calls: number; inputTokens: number; outputTokens: number }>;
     truncated: number;
@@ -193,7 +206,10 @@ function normalize(raw: unknown): Entry | undefined {
     time: Number.isFinite(time) ? time : undefined,
     timeText: Number.isFinite(time) ? (timeText as string) : undefined,
     trace: log.trace ?? fields["logging.googleapis.com/trace"] ?? fields.trace,
-    weight: typeof fields.sampleRate === "number" && fields.sampleRate > 0 ? 1 / fields.sampleRate : 1,
+    weight:
+      typeof fields.sampleRate === "number" && Number.isFinite(fields.sampleRate) && fields.sampleRate > 0 && fields.sampleRate <= 1
+        ? 1 / fields.sampleRate
+        : 1,
   };
 }
 
@@ -295,13 +311,19 @@ export function digest(logs: unknown[], options: DigestOptions = {}): { data: Di
   const services = [...byService]
     .map(([name, list]) => {
       const total = sum(list.map((e) => e.weight));
-      const failures = list.filter((e) => typeof e.fields.errorName === "string").length;
+      const failedList = list.filter((e) => typeof e.fields.errorName === "string");
+      const failures = failedList.length;
+      const errors = failedList.filter((e) => severityRank(e.severity) >= severityRank("ERROR")).length;
+      const warnings = failures - errors;
       const durations = list.map((e): [number, number] => [e.fields.durationMs, e.weight]);
       return {
         name,
         invocations: Math.round(total),
         failures,
+        errors,
+        warnings,
         failureRate: failures / total,
+        errorRate: errors / total,
         p50Ms: percentile(durations, 0.5),
         p95Ms: percentile(durations, 0.95),
         coldStarts: list.filter((e) => e.fields.coldStart === true).length,
@@ -389,7 +411,12 @@ export function digest(logs: unknown[], options: DigestOptions = {}): { data: Di
       actor: who("user", e.fields.actor?.uid ?? e.fields.authUid) || undefined,
       ip: who("ip", e.fields.actor?.ip) || undefined,
       details: Object.fromEntries(
-        Object.entries(e.fields).filter(([k, v]) => !NOT_DETAILS.has(k) && !k.includes("/") && ["string", "number", "boolean"].includes(typeof v)),
+        Object.entries(e.fields)
+          .filter(([k, v]) => !NOT_DETAILS.has(k) && !k.includes("/") && ["string", "number", "boolean"].includes(typeof v))
+          .map(([k, v]) => {
+            const kind = typeof v === "string" ? WHO_KEYS.get(k) : undefined;
+            return [k, kind ? who(kind, v) : v];
+          }),
       ),
     }));
 
@@ -422,11 +449,40 @@ export function digest(logs: unknown[], options: DigestOptions = {}): { data: Di
     .sort((a, b) => b.failureRate - a.failureRate || b.calls - a.calls)
     .slice(0, top);
 
+  // spans, weighted
+  const spanMap = new Map<string, { calls: number; errors: number; totalMs: number; maxMs: number }>();
+  for (const e of invocations) {
+    if (typeof e.fields.spans !== "object" || e.fields.spans === null) continue;
+    for (const [name, stats] of Object.entries(e.fields.spans as Record<string, Fields>)) {
+      const s = spanMap.get(name) ?? { calls: 0, errors: 0, totalMs: 0, maxMs: 0 };
+      const calls = (stats.calls ?? 0) * e.weight;
+      s.calls += calls;
+      s.errors += (stats.errors ?? 0) * e.weight;
+      s.totalMs += (stats.totalMs ?? 0) * e.weight;
+      s.maxMs = Math.max(s.maxMs, stats.maxMs ?? 0);
+      spanMap.set(name, s);
+    }
+  }
+  const spans =
+    spanMap.size > 0
+      ? [...spanMap]
+          .map(([name, s]) => ({
+            name,
+            calls: Math.round(s.calls),
+            errors: Math.round(s.errors),
+            totalMs: Math.round(s.totalMs),
+            avgMs: s.calls > 0 ? Math.round(s.totalMs / s.calls) : 0,
+            maxMs: Math.round(s.maxMs),
+          }))
+          .sort((a, b) => b.totalMs - a.totalMs || b.calls - a.calls)
+          .slice(0, top)
+      : undefined;
+
   // LLM calls, weighted
   const withLlm = invocations.filter((e) => typeof e.fields.llm === "object" && e.fields.llm !== null);
   let llm: Digest["llm"];
   if (withLlm.length > 0) {
-    llm = { calls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, models: {}, truncated: 0, blocked: 0, interrupted: 0, unrecognized: 0 };
+    llm = { calls: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, models: {}, truncated: 0, blocked: 0, interrupted: 0, unrecognized: 0 };
     for (const e of withLlm) {
       const l = e.fields.llm as Fields;
       const w = e.weight;
@@ -434,6 +490,8 @@ export function digest(logs: unknown[], options: DigestOptions = {}): { data: Di
       llm.inputTokens += (l.inputTokens ?? 0) * w;
       llm.outputTokens += (l.outputTokens ?? 0) * w;
       llm.cachedTokens += (l.cachedTokens ?? 0) * w;
+      llm.cacheWriteTokens += (l.cacheWriteTokens ?? 0) * w;
+      llm.reasoningTokens += (l.reasoningTokens ?? 0) * w;
       for (const flag of ["truncated", "blocked", "interrupted", "unrecognized"] as const) llm[flag] += (l[flag] ?? 0) * w;
       if (typeof l.cost === "number") llm.cost = Math.round(((llm.cost ?? 0) + l.cost * w) * 1e9) / 1e9;
       for (const [model, m] of Object.entries((l.models ?? {}) as Record<string, Fields>)) {
@@ -502,12 +560,25 @@ export function digest(logs: unknown[], options: DigestOptions = {}): { data: Di
       audit,
     },
     external,
+    ...(spans ? { spans } : {}),
     llm: llm && {
       ...llm,
       calls: Math.round(llm.calls),
       inputTokens: Math.round(llm.inputTokens),
       outputTokens: Math.round(llm.outputTokens),
       cachedTokens: Math.round(llm.cachedTokens),
+      cacheWriteTokens: Math.round(llm.cacheWriteTokens),
+      reasoningTokens: Math.round(llm.reasoningTokens),
+      truncated: Math.round(llm.truncated),
+      blocked: Math.round(llm.blocked),
+      interrupted: Math.round(llm.interrupted),
+      unrecognized: Math.round(llm.unrecognized),
+      models: Object.fromEntries(
+        Object.entries(llm.models).map(([model, m]) => [
+          model,
+          { calls: Math.round(m.calls), inputTokens: Math.round(m.inputTokens), outputTokens: Math.round(m.outputTokens) },
+        ]),
+      ),
     },
     reliability,
   };
@@ -523,7 +594,8 @@ const PRIVILEGED = /^(authz_(change|admin)|privilege_|user_(created|updated|arch
 const MINUTE = 60_000;
 
 function defaultRules(withAdmins: boolean): Rule[] {
-  const change = (p: Probe) => p.kind === "audit" && PRIVILEGED.test(p.event ?? "");
+  // Exclude self-service sign-ups recorded by wrapBlocking(beforeUserCreated).
+  const change = (p: Probe) => p.kind === "audit" && PRIVILEGED.test(p.event ?? "") && !/beforeCreate/.test(String(p.fields.eventType ?? ""));
   const changeKey = (p: Probe) => `${p.event} by ${actorLabel(p) ?? "unknown"}`;
   const rules: Rule[] = [
     {
@@ -613,8 +685,10 @@ function defaultRules(withAdmins: boolean): Rule[] {
 
 /** The densest stretch of `rule.windowMs`: how many entries (or distinct values) it holds, and from when to when. */
 function busiest(rule: Rule, list: Probe[]) {
-  const timed = list.every((p) => p.time !== undefined);
-  const ordered = timed ? [...list].sort((a, b) => (a.time as number) - (b.time as number)) : list;
+  const withTime = rule.windowMs === undefined ? [] : list.filter((p) => p.time !== undefined);
+  const timed = rule.windowMs !== undefined && withTime.length > 0;
+  // Ignore entries missing a timestamp when timed entries exist, so one incomplete log never disables the window.
+  const ordered = timed ? [...withTime].sort((a, b) => (a.time as number) - (b.time as number)) : list;
   const items = ordered
     .map((probe, index) => ({ probe, token: rule.distinct ? rule.distinct(probe) : String(index) }))
     .filter((item): item is { probe: Probe; token: string } => item.token !== undefined);
@@ -697,9 +771,20 @@ function sections(d: Digest): Section[] {
   const external = d.external.map(
     (h) => `${h.host}: ${h.calls} calls, ${h.failed} failed (${percent(h.failureRate)}), avg ${h.avgMs} ms, max ${h.maxMs} ms, ${Object.entries(h.statuses).map(([s, n]) => `${s}×${n}`).join(" ")}`,
   );
+  const spans = (d.spans ?? []).map(
+    (s) =>
+      `${s.name}: ${s.calls} calls${s.errors > 0 ? `, ${s.errors} failed` : ""}, total ${s.totalMs} ms, avg ${s.avgMs} ms, max ${s.maxMs} ms`,
+  );
+  const llmExtras = d.llm
+    ? [
+        `${d.llm.cachedTokens} cached`,
+        ...(d.llm.cacheWriteTokens > 0 ? [`${d.llm.cacheWriteTokens} cache-write`] : []),
+        ...(d.llm.reasoningTokens > 0 ? [`${d.llm.reasoningTokens} reasoning`] : []),
+      ].join(", ")
+    : "";
   const llm = d.llm
     ? [
-        `${d.llm.calls} calls, ${d.llm.inputTokens} in / ${d.llm.outputTokens} out tokens (${d.llm.cachedTokens} cached)${d.llm.cost === undefined ? "" : `, cost ${d.llm.cost}`}`,
+        `${d.llm.calls} calls, ${d.llm.inputTokens} in / ${d.llm.outputTokens} out tokens (${llmExtras})${d.llm.cost === undefined ? "" : `, cost ${d.llm.cost}`}`,
         ...Object.entries(d.llm.models).map(([m, s]) => `${m}: ${s.calls} calls, ${s.inputTokens} in / ${s.outputTokens} out`),
         ...(d.llm.truncated + d.llm.blocked + d.llm.interrupted + d.llm.unrecognized > 0
           ? [`cut off ${d.llm.truncated}, withheld ${d.llm.blocked}, interrupted ${d.llm.interrupted}, unrecognized ${d.llm.unrecognized}`]
@@ -712,7 +797,8 @@ function sections(d: Digest): Section[] {
     ...(Object.keys(r.retries).length ? [`retries: ${Object.entries(r.retries).map(([k, n]) => `${k}×${n}`).join(", ")}`] : []),
   ];
   const servicesList = d.services.map(
-    (s) => `${s.name}: ${s.invocations} invocations, ${s.failures} failed (${percent(s.failureRate)}), p50 ${s.p50Ms ?? "?"} ms, p95 ${s.p95Ms ?? "?"} ms${s.coldStarts ? `, ${s.coldStarts} cold starts` : ""}`,
+    (s) =>
+      `${s.name}: ${s.invocations} invocations, ${s.failures} failed (${percent(s.failureRate)}${s.failures > 0 ? `; ${s.errors} errors, ${s.warnings} warnings` : ""}), p50 ${s.p50Ms ?? "?"} ms, p95 ${s.p95Ms ?? "?"} ms${s.coldStarts ? `, ${s.coldStarts} cold starts` : ""}`,
   );
   const samples = d.failures.map((g) => `${g.fingerprint}:\n\`\`\`json\n${JSON.stringify(g.sample, null, 1)}\n\`\`\``);
   return [
@@ -720,6 +806,7 @@ function sections(d: Digest): Section[] {
     { title: "Failure groups", blocks: failures },
     { title: "Security and audit", blocks: security },
     { title: "Outgoing calls", blocks: external },
+    { title: "Spans", blocks: spans },
     { title: "LLM calls", blocks: llm },
     { title: "Reliability", blocks: reliability },
     { title: "Services", blocks: servicesList },

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { err } from "neverthrow";
+import { err, ok } from "neverthrow";
 import { digest, parseLogs } from "./digest.js";
 import { AppError, configure, wrapBlocking, wrapCall } from "./index.js";
 import { authBlockingEvent, callableRequest, captureLogs } from "./testing.js";
@@ -166,16 +166,52 @@ describe("digest", () => {
   test("totals LLM tokens and cost, per model", () => {
     const llm = (model: string, input: number, output: number, cost: number, more: Record<string, unknown> = {}) =>
       success({ llm: { calls: 1, inputTokens: input, outputTokens: output, cost, models: { [model]: { calls: 1, inputTokens: input, outputTokens: output } }, ...more } });
-    const { data } = digest([llm("m-1", 100, 20, 0.5), llm("m-1", 50, 10, 0.25, { truncated: 1 }), llm("m-2", 10, 5, 0.1, { blocked: 1 })]);
+    const { data, markdown } = digest([
+      llm("m-1", 100, 20, 0.5, { cachedTokens: 40, cacheWriteTokens: 15, reasoningTokens: 80 }),
+      llm("m-1", 50, 10, 0.25, { truncated: 1, reasoningTokens: 20 }),
+      llm("m-2", 10, 5, 0.1, { blocked: 1 }),
+    ]);
     expect(data.llm).toMatchObject({
       calls: 3,
       inputTokens: 160,
       outputTokens: 35,
+      cachedTokens: 40,
+      cacheWriteTokens: 15,
+      reasoningTokens: 100,
       truncated: 1,
       blocked: 1,
       models: { "m-1": { calls: 2, inputTokens: 150, outputTokens: 30 }, "m-2": { calls: 1 } },
     });
     expect(data.llm?.cost).toBeCloseTo(0.85);
+    expect(markdown).toContain("40 cached, 15 cache-write, 100 reasoning");
+  });
+
+  test("splits service failures into errors (ERROR+) and warnings (WARNING), keeping errorRate", () => {
+    const logs = [
+      asGcloud(success({ sampleRate: 0.5 }), "api", at(0)), // weight 2
+      asGcloud(failure({ severity: "ERROR" }), "api", at(1)),
+      asGcloud(failure({ severity: "WARNING", errorName: "NotFound", errorCode: "not-found", fingerprint: "bbbbbbbbbbbb" }), "api", at(2)),
+    ];
+    const { data, markdown } = digest(logs);
+    const api = data.services.find((s) => s.name === "api");
+    expect(api).toMatchObject({ invocations: 4, failures: 2, errors: 1, warnings: 1 });
+    expect(api?.failureRate).toBeCloseTo(0.5);
+    expect(api?.errorRate).toBeCloseTo(0.25);
+    expect(markdown).toContain("1 errors, 1 warnings");
+  });
+
+  test("aggregates spans weighted across invocations, ranked by totalMs, and omits spans when none exist", () => {
+    expect(digest([success()]).data.spans).toBeUndefined();
+    const { data, markdown } = digest([
+      success({ spans: { "firestore.get": { calls: 2, totalMs: 200, maxMs: 120 }, "pdf.render": { calls: 1, errors: 1, totalMs: 500, maxMs: 500 } } }),
+      success({ sampleRate: 0.5, spans: { "firestore.get": { calls: 1, totalMs: 100, maxMs: 100 } } }), // weight 2
+    ]);
+    expect(data.spans).toEqual([
+      { name: "pdf.render", calls: 1, errors: 1, totalMs: 500, avgMs: 500, maxMs: 500 },
+      { name: "firestore.get", calls: 4, errors: 0, totalMs: 400, avgMs: 100, maxMs: 120 },
+    ]);
+    expect(markdown).toContain("## Spans");
+    expect(markdown).toContain("pdf.render: 1 calls, 1 failed, total 500 ms, avg 500 ms, max 500 ms");
   });
 
   test("counts timeouts, duplicates, handled errors and the reasons retries stopped", () => {
@@ -215,6 +251,50 @@ describe("digest", () => {
     for (const secret of ["mallory", "bob", "203.0.113.5", "198.51.100.9", "Mozilla"]) expect(text).not.toContain(secret);
     expect(data.security.actors).toHaveLength(2);
     expect(data.security.actors[0]?.count).toBe(2);
+  });
+
+  test("pseudonymize also hides who-keys inside audit details", () => {
+    const entry = audit("authz_change", { uid: "admin1", ip: "198.51.100.2" }, 0, {
+      uid: "target-user-secret",
+      ip: "203.0.113.99",
+      userAgent: "SecretBrowser/1.0",
+      role: "editor",
+    });
+    const { markdown, data } = digest([entry], { pseudonymize: true });
+    const text = markdown + JSON.stringify(data);
+    for (const secret of ["target-user-secret", "203.0.113.99", "SecretBrowser/1.0", "admin1", "198.51.100.2"]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(data.security.audit[0]?.details.role).toBe("editor");
+  });
+
+  test("rounds sampled LLM per-model counts and unrecognized count, and ignores bad sampleRate values", () => {
+    const entry = success({
+      sampleRate: 0.3,
+      llm: {
+        calls: 1,
+        inputTokens: 10,
+        outputTokens: 5,
+        unrecognized: 1,
+        models: { "m-1": { calls: 1, inputTokens: 10, outputTokens: 5 } },
+      },
+    });
+    const { data } = digest([entry, success({ sampleRate: Number.POSITIVE_INFINITY }), success({ sampleRate: Number.NaN }), success({ sampleRate: 1.5 })]);
+    expect(Number.isNaN(data.invocations)).toBe(false);
+    expect(Number.isNaN(data.services[0]?.failureRate)).toBe(false);
+    expect(data.invocations).toBe(6); // 1/0.3 rounded (3) + 3 invalid entries counted as weight 1
+    expect(data.llm?.models["m-1"]).toEqual({ calls: 3, inputTokens: 33, outputTokens: 17 });
+    expect(data.llm?.unrecognized).toBe(3);
+  });
+
+  test("a single missing timestamp does not disable windowing for timed entries", () => {
+    const actor = { uid: "mallory", ip: "203.0.113.5" };
+    const logs = [
+      ...repeat(6, (i) => security("authz_fail", actor, i * 900)), // spread across 75 min: never reaches 10 in 5 min
+      ...repeat(5, (i) => security("authz_fail", actor, 10_000 + i * 900)), // spread later
+      { severity: "WARNING", message: "authz_fail", securityEvent: "authz_fail", actor }, // no timestamp
+    ];
+    expect(digest(logs).data.findings).toEqual([]);
   });
 });
 
@@ -325,6 +405,23 @@ describe("findings", () => {
     expect(byNonAdmin).toHaveLength(1);
     expect(byNonAdmin[0]).toMatchObject({ severity: "high" });
     expect(byNonAdmin[0]?.subject).toContain("eve");
+  });
+
+  test("self-service sign-ups from beforeUserCreated are not flagged as privilege changes", async () => {
+    const captured = captureLogs();
+    try {
+      await wrapBlocking(() => ok({}))(
+        authBlockingEvent({ uid: "new-user", eventType: "providers/cloud.auth/eventTypes/user.beforeCreate:password" }),
+      );
+      const adminCreated = audit("user_created", { uid: "eve", ip: "203.0.113.5" }, 60);
+      const found = findings([...captured.entries, adminCreated], { admins: ["admin1"] });
+      expect(found.map((f) => [f.rule, f.subject])).toEqual([
+        ["privilege-change-by-non-admin", "user_created by uid=eve ip=203.0.113.5"],
+        ["privilege-change", "user_created by uid=eve ip=203.0.113.5"],
+      ]);
+    } finally {
+      captured.restore();
+    }
   });
 
   test("thresholds can be changed per rule", () => {

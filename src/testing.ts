@@ -1,6 +1,8 @@
 import type { CloudEvent } from "firebase-functions/v2";
 import type { CallableRequest, Request, Response } from "firebase-functions/v2/https";
 import type { AuthBlockingEvent } from "firebase-functions/v2/identity";
+import type { ScheduledEvent } from "firebase-functions/v2/scheduler";
+import type { Request as TaskRequest } from "firebase-functions/v2/tasks";
 import { configure, settings } from "./options.js";
 import type { LogEntry } from "./output.js";
 
@@ -97,6 +99,11 @@ export function httpExchange({
       res.headersSent = true;
       return res;
     },
+    end(payload?: unknown) {
+      if (payload !== undefined) sent.body = payload;
+      res.headersSent = true;
+      return res;
+    },
     setHeader() {
       return res;
     },
@@ -111,4 +118,28 @@ export function cloudEvent<T>(
   { id = "evt-1", type = "test.event", source = "//test", time = new Date().toISOString() }: Partial<CloudEvent<T>> = {},
 ): CloudEvent<T> {
   return { specversion: "1.0", id, type, source, time, data } as CloudEvent<T>;
+}
+
+/** A ScheduledEvent for `wrapEvent` with `onSchedule`. */
+export function scheduledEvent({
+  jobName = "projects/demo/locations/us-central1/jobs/scheduled",
+  scheduleTime = new Date().toISOString(),
+}: { jobName?: string; scheduleTime?: string } = {}): ScheduledEvent {
+  return { jobName, scheduleTime };
+}
+
+/** A Cloud Tasks request for `wrapTask` with `onTaskDispatched`. */
+export function taskRequest<T = unknown>(
+  data: T = {} as T,
+  {
+    id = "task-1",
+    queueName = "default",
+    retryCount = 0,
+    executionCount = 0,
+    scheduledTime = new Date().toISOString(),
+    headers = {},
+    ...rest
+  }: Partial<Omit<TaskRequest<T>, "data">> = {},
+): TaskRequest<T> {
+  return { data, id, queueName, retryCount, executionCount, scheduledTime, headers, ...rest } as TaskRequest<T>;
 }

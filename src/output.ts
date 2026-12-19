@@ -8,7 +8,14 @@ const TOKEN_COUNT_KEY = /tokens$|token_?count$/i;
 
 const TOKEN_DETAILS_KEY = /tokens_?details$/i;
 
+function matchesCustomSecretKey(key: string): boolean {
+  if (settings.secretKeys.length === 0) return false;
+  const lower = key.toLowerCase();
+  return settings.secretKeys.some((rule) => (typeof rule === "string" ? lower === rule : rule.test(key)));
+}
+
 function isSecretKey(key: string, value: unknown): boolean {
+  if (matchesCustomSecretKey(key)) return true;
   if (!SECRET_KEY.test(key)) return false;
   if (typeof value === "number" && TOKEN_COUNT_KEY.test(key)) return false;
   if (typeof value === "object" && value !== null && TOKEN_DETAILS_KEY.test(key)) return false; // its own keys are judged on their own
@@ -65,20 +72,29 @@ export const REPORTED_ERROR_EVENT = "type.googleapis.com/google.devtools.clouder
 // What an oversized entry keeps: enough to find and investigate the invocation.
 const KEY_FIELDS = [
   "authUid",
+  "eventId",
+  "eventType",
+  "taskId",
+  "queueName",
+  "retryCount",
   "actor",
   "auditEvent",
   "auditEvents",
   "securityEvent",
+  "securityEvents",
   "errorName",
   "errorCode",
   "fingerprint",
   "publicMessage",
   "retryable",
+  "duplicate",
+  "retries",
   "provider",
   "upstream",
   "durationMs",
   "sampleRate",
   "external",
+  "spans",
   "llm",
   "coldStart",
   "httpRequest",
@@ -86,7 +102,11 @@ const KEY_FIELDS = [
 ];
 
 function hasToJSON(value: object): value is { toJSON(): unknown } {
-  return typeof (value as { toJSON?: unknown }).toJSON === "function";
+  try {
+    return typeof (value as { toJSON?: unknown }).toJSON === "function";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -115,15 +135,47 @@ function hostOf(url: unknown): string | undefined {
   }
 }
 
+function safeRead(obj: Record<string, unknown>, key: string): unknown {
+  try {
+    return obj[key];
+  } catch {
+    return "[Unserializable]";
+  }
+}
+
 /**
  * An Error as plain fields. Its message, stack and cause are not enumerable, and `toJSON` (axios, HttpsError) is far
  * smaller than the own fields. `stack: false` leaves the stack out, for an error whose stack the entry already holds.
  */
 export function errorFields(error: Error, { stack = true }: { stack?: boolean } = {}): Record<string, unknown> {
-  const { name, message, cause } = error;
-  const fields = hasToJSON(error) ? (error.toJSON() as object) : error;
-  const out: Record<string, unknown> = { ...fields, name, message, stack: error.stack, cause };
-  for (const [key, value] of Object.entries(out)) out[key] = withoutExchange(value);
+  const name = safeRead(error as unknown as Record<string, unknown>, "name");
+  const message = safeRead(error as unknown as Record<string, unknown>, "message");
+  const errorStack = safeRead(error as unknown as Record<string, unknown>, "stack");
+  const cause = safeRead(error as unknown as Record<string, unknown>, "cause");
+  let source: unknown = error;
+  if (hasToJSON(error)) {
+    try {
+      source = error.toJSON();
+    } catch {
+      source = error;
+    }
+  }
+  const out: Record<string, unknown> = {};
+  if (typeof source === "object" && source !== null) {
+    try {
+      for (const key of Object.keys(source)) out[key] = safeRead(source as Record<string, unknown>, key);
+    } catch {
+      // Keep the core error fields even when enumeration throws.
+    }
+  }
+  Object.assign(out, { name, message, stack: errorStack, cause });
+  for (const [key, value] of Object.entries(out)) {
+    try {
+      out[key] = withoutExchange(value);
+    } catch {
+      out[key] = "[Unserializable]";
+    }
+  }
   if (!stack) delete out.stack; // toJSON may carry it as well
   return out;
 }
@@ -139,14 +191,35 @@ function sanitize(value: unknown, depth = 0, seen = new WeakSet<object>()): unkn
   if (depth > MAX_DEPTH) return "[Truncated]";
   seen.add(value);
   try {
-    if (value instanceof Error) return sanitize(errorFields(value), depth, seen);
-    if (hasToJSON(value)) return sanitize(value.toJSON(), depth, seen); // Date, Timestamp, Buffer, ...
+    if (value instanceof Error) return sanitize(errorFields(value), depth + 1, seen);
+    if (hasToJSON(value)) {
+      let json: unknown;
+      try {
+        json = value.toJSON();
+      } catch {
+        return "[Unserializable]";
+      }
+      return sanitize(json, depth + 1, seen); // Date, Timestamp, Buffer, ...
+    }
     if (Array.isArray(value)) {
       const items = value.slice(0, MAX_ARRAY).map((v) => sanitize(v, depth + 1, seen));
       return value.length > MAX_ARRAY ? [...items, `[…${value.length - MAX_ARRAY} more]`] : items;
     }
+    let keys: string[];
+    try {
+      keys = Object.keys(value);
+    } catch {
+      return "[Unserializable]";
+    }
     return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, isSecretKey(k, v) ? "[REDACTED]" : sanitize(v, depth + 1, seen)]),
+      keys.map((k) => {
+        try {
+          const v = (value as Record<string, unknown>)[k];
+          return [k, isSecretKey(k, v) ? "[REDACTED]" : sanitize(v, depth + 1, seen)];
+        } catch {
+          return [k, "[Unserializable]"];
+        }
+      }),
     );
   } finally {
     seen.delete(value);
@@ -168,10 +241,17 @@ function deliver(entry: LogEntry): void {
 }
 
 export function emit(severity: LogSeverity, rawMessage: string, payload: object, extra: object = {}): void {
-  const message = redactString(rawMessage);
-  const entry: LogEntry = { ...(sanitize(payload) as Record<string, unknown>), ...extra, severity, message };
-  const bytes = Buffer.byteLength(JSON.stringify(entry));
-  if (bytes <= MAX_ENTRY_BYTES) return deliver(entry);
-  const kept = Object.fromEntries(KEY_FIELDS.filter((k) => k in entry).map((k) => [k, entry[k]]));
-  deliver({ ...kept, ...extra, severity, message: message.slice(0, MAX_STRING), truncatedBytes: bytes });
+  const bounded =
+    rawMessage.length > SCAN_LIMIT ? `${rawMessage.slice(0, SCAN_LIMIT)}…[+${rawMessage.length - SCAN_LIMIT} chars]` : rawMessage;
+  let message = "[Unserializable]";
+  try {
+    message = redactString(bounded);
+    const entry: LogEntry = { ...(sanitize(payload) as Record<string, unknown>), ...extra, severity, message };
+    const bytes = Buffer.byteLength(JSON.stringify(entry));
+    if (bytes <= MAX_ENTRY_BYTES) return deliver(entry);
+    const kept = Object.fromEntries(KEY_FIELDS.filter((k) => k in entry).map((k) => [k, entry[k]]));
+    deliver({ ...kept, ...extra, severity, message: message.slice(0, MAX_STRING), truncatedBytes: bytes });
+  } catch (e) {
+    deliver({ ...extra, severity, message: message.slice(0, MAX_STRING), loggingError: e instanceof Error ? e.message : String(e) });
+  }
 }

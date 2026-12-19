@@ -43,4 +43,9 @@ describe("package.json, as npm will publish it", () => {
   test("every file it lists (other than the build output) exists", () => {
     for (const entry of pkg.files as string[]) if (entry !== "dist") expect(existsSync(join(root, entry)), entry).toBe(true);
   });
+
+  test("zod is not a peerDependency because Standard Schema v1 needs no runtime or type dependency", () => {
+    expect(pkg.peerDependencies?.zod).toBeUndefined();
+    expect(pkg.dependencies?.zod).toBeUndefined();
+  });
 });

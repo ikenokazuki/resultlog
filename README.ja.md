@@ -53,11 +53,13 @@ Firebase Functions と Result 型を組み合わせるプロジェクトでは�
     - [`wrapCall` (function)](#wrapcall-function)
     - [`wrapRequest` (function)](#wraprequest-function)
     - [`wrapEvent` (function)](#wrapevent-function)
+    - [`wrapTask` (function)](#wraptask-function)
     - [`wrapBlocking` (function)](#wrapblocking-function)
   - [エラー](#エラー)
     - [`defineError` (function)](#defineerror-function)
     - [`AppError` (class)](#apperror-class)
     - [`InvalidInput` (class)](#invalidinput-class)
+    - [`Unauthenticated` (class)](#unauthenticated-class)
     - [`DeadlineExceeded` (class)](#deadlineexceeded-class)
   - [他のサービスの呼び出し](#他のサービスの呼び出し)
     - [`toExternalError` (function)](#toexternalerror-function)
@@ -72,6 +74,7 @@ Firebase Functions と Result 型を組み合わせるプロジェクトでは�
     - [`logContext.security` (method)](#logcontextsecurity-method)
     - [`logContext.setActor` (method)](#logcontextsetactor-method)
     - [`logContext.llm` (method)](#logcontextllm-method)
+    - [`logContext.span` (method)](#logcontextspan-method)
     - [`logContext.signal` (property)](#logcontextsignal-property)
   - [設定](#設定)
     - [`configure` (function)](#configure-function)
@@ -84,6 +87,8 @@ Firebase Functions と Result 型を組み合わせるプロジェクトでは�
     - [`callableRequest` (function)](#callablerequest-function)
     - [`httpExchange` (function)](#httpexchange-function)
     - [`cloudEvent` (function)](#cloudevent-function)
+    - [`scheduledEvent` (function)](#scheduledevent-function)
+    - [`taskRequest` (function)](#taskrequest-function)
     - [`authBlockingEvent` (function)](#authblockingevent-function)
   - [アプリ側で](#アプリ側で)
     - [`parseError` (function)](#parseerror-function)
@@ -148,6 +153,7 @@ Firebase Functions と Result 型を組み合わせるプロジェクトでは�
 - [ログの費用](#ログの費用)
 - [マスキング](#マスキング)
 - [制限事項](#制限事項)
+- [0.2 からのアップグレード](#02-からのアップグレード)
 - [0.1 からのアップグレード](#01-からのアップグレード)
 - [開発](#開発)
 - [ライセンス](#ライセンス)
@@ -160,7 +166,7 @@ npm install resultlog
 
 [neverthrow](https://github.com/supermacro/neverthrow) は resultlog に同梱され、resultlog が再エクスポートします。ハンドラに必要なのは `import { ok, err, ResultAsync } from "resultlog"` だけで、pnpm や yarn でも動きます。自分でも `neverthrow` から import する場合、範囲が `^8.2.0` と重なっていれば、どちらも同じコピーに解決されます。
 
-`firebase-functions` と `firebase-admin` は peer dependency です。Functions のプロジェクトにはすでに入っているはずで、足りないものは npm が入れます。`zod` は任意です（下記）。
+`firebase-functions` と `firebase-admin` は peer dependency です。Functions のプロジェクトにはすでに入っているはずで、足りないものは npm が入れます。スキーマ検証は [Standard Schema v1](https://standardschema.dev/) を使うため、スキーマライブラリへの依存はありません。
 
 ESM と CommonJS の両方と型定義を同梱していて、`module: nodenext`（Firebase の既定）、`bundler`、古い `node` の解決方法で使えます。
 
@@ -168,10 +174,10 @@ ESM と CommonJS の両方と型定義を同梱していて、`module: nodenext`
 
 - Node.js 22 以上
 - `firebase-functions` 6 または 7（v2 API）と `firebase-admin`
-- `zod` 4: 任意。渡すスキーマの型にだけ必要です
+- Standard Schema v1 準拠のバリデータ（任意）: Zod 4（`zod/mini`、`@zod/mini`、`z.compile()` を含む）、Zod 3.24+、Valibot、ArkType など
 - TypeScript 5.4 以降
 
-テストは firebase-functions 7.4、6.6、6.0 で通り、peer 範囲が許す最低版（firebase-admin 11.10、firebase-functions 6.0、zod 4.0）でも通ります。型定義は、`skipLibCheck` が有効でなければ firebase-functions 7 が必要です（6 は `firebase-functions/v2/https` から `Response` と `CallableResponse` を export していないため）。
+テストは firebase-functions 7.4、6.6、6.0 で通り、peer 範囲が許す最低版（firebase-admin 11.10、firebase-functions 6.0）および Zod 4.6（`zod`、`zod/mini`、`z.compile()`、`zod/v3`）で通ります。型定義は、`skipLibCheck` が有効でなければ firebase-functions 7 が必要です（6 は `firebase-functions/v2/https` から `Response` と `CallableResponse` を export していないため）。
 
 エントリポイント: `resultlog`（サーバー側）、`resultlog/client`（アプリ側。サーバー側の import を含みません）、`resultlog/testing`、`resultlog/digest`、`resultlog/monitoring`、そして `resultlog` コマンド（`digest` と `monitoring`）。
 
@@ -216,17 +222,17 @@ resultlog が公開するものは次のとおりです。最初のグループ�
 
 **`resultlog`**
 
-- [`wrapCall`](#wrapcall-function)、[`wrapRequest`](#wraprequest-function)、[`wrapEvent`](#wrapevent-function)、[`wrapBlocking`](#wrapblocking-function): `Result` を返すハンドラを Firebase のトリガーが受け取れる形にし、実行ごとに 1 本のログエントリを書きます
-- [`defineError`](#defineerror-function) と [`AppError`](#apperror-class): スタックを保ち、ログへの出し方・クライアントへの見せ方・リトライの要否を持つエラーを作ります。[`InvalidInput`](#invalidinput-class) と [`DeadlineExceeded`](#deadlineexceeded-class) は、ライブラリ自身が起こす 2 つのエラーです
+- [`wrapCall`](#wrapcall-function)、[`wrapRequest`](#wraprequest-function)、[`wrapEvent`](#wrapevent-function)、[`wrapTask`](#wraptask-function)、[`wrapBlocking`](#wrapblocking-function): `Result` を返すハンドラを Firebase のトリガーが受け取れる形にし、実行ごとに 1 本のログエントリを書きます
+- [`defineError`](#defineerror-function) と [`AppError`](#apperror-class): スタックを保ち、ログへの出し方・クライアントへの見せ方・リトライの要否を持つエラーを作ります。[`InvalidInput`](#invalidinput-class)、[`Unauthenticated`](#unauthenticated-class)、[`DeadlineExceeded`](#deadlineexceeded-class) は、ライブラリ自身が起こすエラーです
 - [`toExternalError`](#toexternalerror-function) と [`ExternalError`](#externalerror-class): 外部の障害（Stripe、AI プロバイダ、Firestore、fetch、axios）を 1 つのエラーモデルにします
 - [`retry`](#retry-function) と [`fallback`](#fallback-function): すでにあるリトライに重ねずに、呼び出しをやり直したり別のプロバイダを試したりします
-- [`logContext`](#ハンドラ内でのログ): 実行のエントリに情報を足します。[`set`](#logcontextset-method)、[`debug`](#logcontextdebug-method)、[`error`](#logcontexterror-method)、[`audit`](#logcontextaudit-method)、[`security`](#logcontextsecurity-method)、[`setActor`](#logcontextsetactor-method)、[`llm`](#logcontextllm-method)、[`signal`](#logcontextsignal-property)
-- [`configure`](#configure-function): サンプリング、タイムアウト、マスキング、LLM の価格関数、actor の扱い、sink を設定します
+- [`logContext`](#ハンドラ内でのログ): 実行のエントリに情報を足します。[`set`](#logcontextset-method)、[`debug`](#logcontextdebug-method)、[`error`](#logcontexterror-method)、[`audit`](#logcontextaudit-method)、[`security`](#logcontextsecurity-method)、[`setActor`](#logcontextsetactor-method)、[`llm`](#logcontextllm-method)、[`span`](#logcontextspan-method)、[`signal`](#logcontextsignal-property)
+- [`configure`](#configure-function): サンプリング、タイムアウト、マスキング、共通属性、LLM の価格関数、actor の扱い、sink を設定します
 - [`firestoreIdempotency`](#firestoreidempotency-function): 1 つのイベントでイベントトリガーが 2 回動かないようにします
 - [`fingerprint`](#fingerprint-function): 失敗の種類に名前を付けます
 - [neverthrow](https://github.com/supermacro/neverthrow) 自身の API を再エクスポートします（`ok`、`err`、`okAsync`、`errAsync`、`Result`、`ResultAsync`、`Ok`、`Err`、`safeTry`、`fromPromise`、`fromSafePromise`、`fromThrowable`、`fromAsyncThrowable`）。1 行の import で、ハンドラと、それが返す `Result` の両方が使えます
 
-**`resultlog/testing`**: [`captureLogs`](#capturelogs-function)、[`callableRequest`](#callablerequest-function)、[`httpExchange`](#httpexchange-function)、[`cloudEvent`](#cloudevent-function)、[`authBlockingEvent`](#authblockingevent-function)
+**`resultlog/testing`**: [`captureLogs`](#capturelogs-function)、[`callableRequest`](#callablerequest-function)、[`httpExchange`](#httpexchange-function)、[`cloudEvent`](#cloudevent-function)、[`scheduledEvent`](#scheduledevent-function)、[`taskRequest`](#taskrequest-function)、[`authBlockingEvent`](#authblockingevent-function)
 
 **`resultlog/client`**: [`parseError`](#parseerror-function)、[`parseErrorBody`](#parseerrorbody-function)
 
@@ -251,8 +257,9 @@ resultlog が公開するものは次のとおりです。最初のグループ�
 | アダプタ | 使う場所 | 最初から入る属性 | Ok | Err（WARNING） | Err（ERROR / CRITICAL） |
 |---|---|---|---|---|---|
 | `wrapCall([schema,] fn, options?)` | `onCall` | `authUid`、`httpRequest` | 値をクライアントに返す | `HttpsError(code, publicMessage, details)` を throw | `HttpsError(code, publicMessage)` を throw（details なし） |
-| `wrapRequest([schema,] fn, options?)` | `onRequest` | `httpRequest`（method、path） | `200` で値を JSON 返却 | コードに対応する HTTP ステータスで `{ error: { status, message, details } }` を返す | 同じ形で `details` なし |
+| `wrapRequest([schema,] fn, options?)` | `onRequest` | `httpRequest`（method、path） | `200` で値を JSON 返却（`undefined` のときは本文なしの `204`） | コードに対応する HTTP ステータスで `{ error: { status, message, details } }` を返す | 同じ形で `details` なし |
 | `wrapEvent(fn, options?)` | Pub/Sub、Firestore、Scheduler など | `eventId`、`eventType` | — | ログを出して正常終了（`retryable` なエラーは再 throw） | ログを出して再 throw（リトライ有効ならリトライされる。`retryable: false` なら正常終了） |
+| `wrapTask([schema,] fn, options?)` | `onTaskDispatched` | `taskId`、`queueName`、`retryCount` | — | ログを出して正常終了（`retryable` なエラーは再 throw） | ログを出して `HttpsError` を再 throw |
 | `wrapBlocking(fn, options?)` | `beforeUserSignedIn`、`beforeUserCreated` | `eventId`、`eventType` | Firebase に返す（カスタムクレームなど）。監査イベント `authn_login_success`（サインアップは `user_created`） | `HttpsError` を throw。セキュリティイベント `authn_login_fail` | 同じ。ただし `failOpen: true` ならサインインを通す |
 
 **ハンドラのオプション。** どのアダプタも、最後の引数で受け取ります。
@@ -270,7 +277,7 @@ interface HandlerOptions {
 
 #### `wrapCall` (function)
 
-`onCall` 用です。`Ok` の値はクライアントに返ります。`Err` は、そのエラーの `code` と `publicMessage` を持つ `HttpsError` になります。WARNING のエラーには、`reason`（エラーの名前）を含む `details` も付くので、アプリは同じコードを共有するエラーを見分けられます。zod のスキーマを渡すと、`fn` の前に `request.data` が `safeParseAsync` で検証され、型はスキーマから決まります。
+`onCall` 用です。`Ok` の値はクライアントに返ります。`Err` は、そのエラーの `code` と `publicMessage` を持つ `HttpsError` になります。WARNING のエラーには、`reason`（エラーの名前）を含む `details` も付くので、アプリは同じコードを共有するエラーを見分けられます。Standard Schema v1 のスキーマ（Zod、`zod/mini`、`z.compile()`、Valibot、ArkType など）を渡すと、`fn` の前に `request.data` が `~standard.validate` で検証され（Zod の同期コンパイル済み高速パスもそのまま効きます）、型はスキーマから決まります。
 
 **シグネチャ:**
 
@@ -280,11 +287,11 @@ function wrapCall<T>(
   options?: HandlerOptions,
 ): (request: CallableRequest, response?: CallableResponse) => Promise<T>;
 
-function wrapCall<S extends ZodType, T>(
+function wrapCall<S extends StandardSchemaV1, T>(
   schema: S,
-  fn: (request: CallableRequest<output<S>>, response?: CallableResponse) => Outcome<T>,
+  fn: (request: CallableRequest<SchemaOutput<S>>, response?: CallableResponse) => Outcome<T>,
   options?: HandlerOptions,
-): (request: CallableRequest<input<S>>, response?: CallableResponse) => Promise<T>;
+): (request: CallableRequest<SchemaInput<S>>, response?: CallableResponse) => Promise<T>;
 ```
 
 **例:**
@@ -305,7 +312,8 @@ export const reserve = onCall(
 );
 ```
 
-- 不正な入力は [`InvalidInput`](#invalidinput-class) エラー（`invalid-argument`、WARNING）になり、`fn` は呼ばれません。zod の `issues` はログに残り、`details.issues` としてクライアントにも届くので、フォームは項目ごとにメッセージを出せます（[`parseError`](#parseerror-function) が `fieldErrors` にします）。スキーマがなければ、`request.data` は `unknown` です。
+- 不正な入力は [`InvalidInput`](#invalidinput-class) エラー（`invalid-argument`、WARNING）になり、`fn` は呼ばれません。検証の `issues` はログに残り、`details.issues` としてクライアントにも届くので、フォームは項目ごとにメッセージを出せます（[`parseError`](#parseerror-function) が `fieldErrors` にします）。スキーマがなければ、`request.data` は `unknown` です。
+- `{ auth: "required" }` を渡すと、入力検証の前に未認証の呼び出しを [`Unauthenticated`](#unauthenticated-class) で拒否し（`securityEvent: "authz_fail"` を記録）、`fn` 内で `request.auth` を非 null に絞り込みます。
 - Firebase のクライアント SDK は `undefined` のプロパティを `null` として送るので、任意の項目は `.optional()` ではなく `.nullish()` で宣言してください。
 - `response` は `onCall` のストリーミング応答です: `(request, response) => { response?.sendChunk(part); … }`。
 - エントリには、最初から `authUid`、呼び出した人の `actor`（[誰が呼んだか](#誰が呼んだか)を参照）、クライアントが受け取るステータスを持つ `httpRequest` が入ります。
@@ -316,7 +324,7 @@ export const reserve = onCall(
 
 #### `wrapRequest` (function)
 
-`onRequest` 用です。`Ok` の値は `200` の JSON で返ります。`Err` は、そのコードに対応する HTTP ステータスと、callable のエラーと同じ形の本文 `{ error: { status, message, details } }` で返ります。スキーマを渡すと `req.body` が検証され、型が付きます。ハンドラがすでに応答していれば（`res.headersSent`）何も送らず、エントリには送ったステータスが記録されます。
+`onRequest` 用です。`Ok` の値は `200` の JSON で返ります（値が `undefined` のときは本文なしの `204`）。`Err` は、そのコードに対応する HTTP ステータスと、callable のエラーと同じ形の本文 `{ error: { status, message, details } }` で返ります。スキーマを渡すと `req.body` が検証され、型が付きます。ハンドラがすでに応答していれば（`res.headersSent`）何も送らず、エントリには送ったステータスが記録されます。
 
 **シグネチャ:**
 
@@ -326,9 +334,9 @@ function wrapRequest<T>(
   options?: HandlerOptions,
 ): (req: Request, res: Response) => Promise<void>;
 
-function wrapRequest<S extends ZodType, T>(
+function wrapRequest<S extends StandardSchemaV1, T>(
   schema: S,
-  fn: (req: Request & { body: output<S> }, res: Response) => Outcome<T>,
+  fn: (req: Request & { body: SchemaOutput<S> }, res: Response) => Outcome<T>,
   options?: HandlerOptions,
 ): (req: Request, res: Response) => Promise<void>;
 ```
@@ -364,11 +372,13 @@ function wrapEvent<E>(
   options?: EventOptions,
 ): (event: E) => Promise<void>;
 
-interface EventOptions extends HandlerOptions {
+interface EventOptions<E = unknown> extends HandlerOptions {
   /** CloudEvent の `time` がこれより古いイベントは、`fn` を呼ばずに受理する（WARNING として記録）。 */
   maxEventAgeMs?: number;
   /** すでに処理したイベントを飛ばす。`firestoreIdempotency` を参照。 */
   idempotency?: IdempotencyStore;
+  /** 重複防止のカスタムキー（既定は `event.id`、`onSchedule` では `jobName:scheduleTime`）。 */
+  idempotencyKey?: (event: E) => string | undefined;
   /** 確保（claim）が再配信を止める時間。既定はタイムアウト + 60 秒（タイムアウトの設定がなければ 540 秒）。 */
   leaseMs?: number;
 }
@@ -391,7 +401,51 @@ export const onOrder = onMessagePublished(
 
 - イベントの型は、汎用のトリガー関数からは推論されません。上のように注釈を付けるか、トリガーの型引数を渡してください: `onMessagePublished<Order>("orders", wrapEvent((event) => …))`。イベントのペイロードは検証されません。ハンドラの中で zod を使って検証してください。
 - `maxEventAgeMs` はリトライの暴走を止めます。リトライを有効にすると、Cloud Functions（第 2 世代）は失敗するイベントを最長 24 時間リトライし続けます。上限より古いイベントは、`fn` を呼ばずに受理し、`EventTooOld` の WARNING として記録します。
-- `idempotency` を渡すと、ハンドラはイベントごとに 1 回だけ動きます。[`firestoreIdempotency`](#firestoreidempotency-function)を参照してください。
+- `idempotency` を渡すと、ハンドラはイベントごとに 1 回だけ動きます。[`firestoreIdempotency`](#firestoreidempotency-function)を参照してください。`onSchedule` では既定で `jobName:scheduleTime` を使い、`idempotencyKey` で任意のキーも指定できます。
+
+[⬆️ 先頭へ](#目次)
+
+---
+
+#### `wrapTask` (function)
+
+Cloud Tasks（`onTaskDispatched`）用です。`taskId`、`queueName`、`retryCount` などのメタデータを自動記録します。`retryable` なエラーは `HttpsError` として再 throw し（Firebase による `"Unhandled error"` の重複ログを防ぎつつ Cloud Tasks にリトライさせる）、`retryable` でないエラー（`InvalidInput` を含む）は受理して完了します。
+
+**シグネチャ:**
+
+```ts
+function wrapTask<T>(
+  fn: (request: TaskRequest<unknown>) => Outcome<T>,
+  options?: TaskOptions<unknown>,
+): (request: TaskRequest<unknown>) => Promise<void>;
+
+function wrapTask<S extends StandardSchemaV1, T>(
+  schema: S,
+  fn: (request: TaskRequest<SchemaOutput<S>>) => Outcome<T>,
+  options?: TaskOptions<SchemaOutput<S>>,
+): (request: TaskRequest<SchemaInput<S>>) => Promise<void>;
+
+interface TaskOptions<T = unknown> extends HandlerOptions {
+  idempotency?: IdempotencyStore;
+  idempotencyKey?: (request: TaskRequest<T>) => string | undefined;
+  leaseMs?: number;
+}
+```
+
+**例:**
+
+```ts
+import { onTaskDispatched } from "firebase-functions/v2/tasks";
+import { z } from "zod";
+import { wrapTask } from "resultlog";
+
+export const sendReceipt = onTaskDispatched(
+  wrapTask(z.object({ orderId: z.string() }), (request) => emailReceipt(request.data.orderId)),
+);
+```
+
+- `onTaskDispatched` が旧 `(data, context)` 形式と誤認しないよう、常に 1 引数の関数を返します。
+- カスタムの `idempotencyKey` がない場合はスキーマ検証前に `request.id` で重複判定し、指定時は検証後の型付きペイロードでキーを計算します。
 
 [⬆️ 先頭へ](#目次)
 
@@ -557,6 +611,28 @@ await expect(reserve(callableRequest({ sku: 1 }, { uid: "u1" }))).rejects.toMatc
   code: "invalid-argument",
   details: { reason: "InvalidInput", issues: [{ path: ["sku"] }] },
 });
+```
+
+[⬆️ 先頭へ](#目次)
+
+---
+
+#### `Unauthenticated` (class)
+
+[`wrapCall`](#wrapcall-function) で `{ auth: "required" }` を指定したとき、未認証の呼び出しで発生するエラーです。`unauthenticated`、WARNING、`securityEvent: "authz_fail"`。
+
+**シグネチャ:**
+
+```ts
+class Unauthenticated extends AppError {} // code: "unauthenticated", securityEvent: "authz_fail"
+```
+
+**例:**
+
+```ts
+import { err, ok, Unauthenticated } from "resultlog";
+
+const requireUser = (uid?: string) => (uid ? ok(uid) : err(new Unauthenticated("no auth context")));
 ```
 
 [⬆️ 先頭へ](#目次)
@@ -924,6 +1000,29 @@ logContext.llm(response, { model: "my-alias", inputTokens: 1200 }); // 読み取
 
 ---
 
+#### `logContext.span` (method)
+
+同期・`Promise`・`Result`・`ResultAsync` の処理時間を計測し、追加のログ行を出さずに実行エントリの `spans` に集計します。HTTP 観測で見えない Firestore/gRPC や CPU 処理の計測に向いています。
+
+**シグネチャ:**
+
+```ts
+logContext.span<T>(name: string, fn: () => T): T;
+```
+
+**例:**
+
+```ts
+import { logContext } from "resultlog";
+
+const user = await logContext.span("firestore.getUser", () => findUser(id));
+// → "spans": { "firestore.getUser": { "calls": 1, "totalMs": 42, "maxMs": 42 } }
+```
+
+[⬆️ 先頭へ](#目次)
+
+---
+
 #### `logContext.signal` (property)
 
 [タイムアウトのガード](#タイムアウト)が実行を打ち切る直前に abort される `AbortSignal` です。ハンドラ自体は止められないので、止められる呼び出しにこのシグナルを渡してください。ラップされたハンドラの外では undefined です。
@@ -969,6 +1068,10 @@ interface LogOptions {
   recordExternalCalls?: boolean;
   /** 組み込みのパターンに加えてマスクするパターン。一致した部分は "[REDACTED:custom]" になる。 */
   secretPatterns?: RegExp[];
+  /** 追加でマスクするキー名（大文字小文字を区別しない完全一致）または正規表現。一致すると "[REDACTED]" になる。 */
+  secretKeys?: (string | RegExp)[];
+  /** 全エントリに既定で付ける属性（例: `{ release: process.env.K_REVISION }`）。 */
+  defaultAttrs?: Record<string, unknown>;
   /** LLM 呼び出し 1 回の価格（単位は自由）。合計が `llm.cost`。価格を付けられない呼び出しは undefined を返す。 */
   price?: (call: LlmCall) => number | undefined;
   /** "security"（既定）: actor は監査・セキュリティのエントリにだけ載る。"all": 全エントリに載る。 */
@@ -1192,6 +1295,48 @@ function cloudEvent<T>(data: T, options?: Partial<CloudEvent<T>>): CloudEvent<T>
 const handler = wrapEvent((event: CloudEvent<{ id: string }>) => processOrder(event.data.id));
 await handler(cloudEvent({ id: "o1" }, { id: "evt-1" }));
 await handler(cloudEvent({ id: "o1" }, { id: "evt-1" })); // 同じ id をもう一度: 再配信
+```
+
+[⬆️ 先頭へ](#目次)
+
+---
+
+#### `scheduledEvent` (function)
+
+`onSchedule` と `wrapEvent` のテスト用に `ScheduledEvent` を作ります。
+
+**シグネチャ:**
+
+```ts
+function scheduledEvent(options?: { jobName?: string; scheduleTime?: string }): ScheduledEvent;
+```
+
+**例:**
+
+```ts
+const event = scheduledEvent({ scheduleTime: "2026-12-19T00:00:00Z" });
+await handler(event);
+```
+
+[⬆️ 先頭へ](#目次)
+
+---
+
+#### `taskRequest` (function)
+
+`onTaskDispatched` と `wrapTask` のテスト用に Cloud Tasks の `Request` を作ります。
+
+**シグネチャ:**
+
+```ts
+function taskRequest<T = unknown>(data?: T, options?: Partial<Omit<TaskRequest<T>, "data">>): TaskRequest<T>;
+```
+
+**例:**
+
+```ts
+const req = taskRequest({ orderId: "o1" }, { id: "task-1", queueName: "orders", retryCount: 1 });
+await handler(req);
 ```
 
 [⬆️ 先頭へ](#目次)
@@ -1474,6 +1619,7 @@ resultlog digest [file] [options]
   --pseudonymize           uid、IP アドレス、ユーザーエージェントを仮名に置き換える
   --admins uid1,uid2       権限やアカウントを変更してよい uid。それ以外による変更は高い重大度の finding になる
   --threshold rule=N       検知ルールのしきい値を変える（繰り返し指定できる）
+  --fail-on LEVEL          info|low|medium|high 以上の finding があれば終了コード 1 で終わる
 ```
 
 **例:**
@@ -1998,7 +2144,7 @@ resource.type="cloud_run_revision" AND httpRequest.status>=500
 resource.type="cloud_run_revision" AND jsonPayload.securityEvent="authn_token_reuse"
 
 # 権限やアカウントの変更
-resource.type="cloud_run_revision" AND jsonPayload.auditEvent=~"^(authz_(change|admin)|privilege_|user_(created|updated|archived|deleted))"
+resource.type="cloud_run_revision" AND jsonPayload.auditEvent=~"^(authz_(change|admin)|privilege_|user_(created|updated|archived|deleted))" AND NOT jsonPayload.eventType:"beforeCreate"
 
 # タイムアウトで打ち切られた関数
 resource.type="cloud_run_revision" AND jsonPayload.errorName="DeadlineExceeded"
@@ -2358,7 +2504,18 @@ Cloud Logging は、毎月プロジェクトあたり最初の 50 GiB を超え�
 - `wrapEvent` がエラーを再 throw すると、Functions のランタイム側でも同じエラーがログに出ることがあり、Error Reporting で 2 回数えられる場合があります。
 - タイムアウトのガードは、遅い実行に代わって応答しますが、その処理自体は止められません。中断できる呼び出しには `logContext.signal` を渡してください。
 - スタックトレースが残るのは、返したり throw したりしたものが `Error` の場合だけです。文字列ではなく `AppError` のサブクラスを返してください。
-- resultlog が書き出す項目（`actor`、`auditEvent`、`auditEvents`、`securityEvent`、`securityEvents`、`httpRequest`、`context`、`errorName`、`errorCode`、`fingerprint`、`publicMessage`、`retryable`、`durationMs`、`breadcrumbs`、`cause`、`sampleRate`、`handledErrors`、`retries`、`external`、`llm`、`coldStart`、`duplicate`、`provider`、`upstream`）は、同じ名前の属性を上書きします。
+- resultlog が書き出す項目（`actor`、`auditEvent`、`auditEvents`、`securityEvent`、`securityEvents`、`httpRequest`、`context`、`errorName`、`errorCode`、`fingerprint`、`publicMessage`、`retryable`、`durationMs`、`breadcrumbs`、`cause`、`sampleRate`、`handledErrors`、`retries`、`external`、`spans`、`llm`、`coldStart`、`duplicate`、`taskId`、`queueName`、`retryCount`、`provider`、`upstream`）は、同じ名前の属性を上書きします。
+
+## 0.2 からのアップグレード
+
+0.3.0 では、Standard Schema v1 対応、Cloud Tasks / Scheduler 対応、`auth: "required"`、`logContext.span`、`digest` と `configure` の強化に加え、信頼性・セキュリティ周りの複数の不具合を修正しています。
+
+- **Standard Schema v1（`zod` の peer dependency 不要）。** `zod` は peer dependency から外れました。Zod 4（`zod`、`zod/mini`、`@zod/mini`、`z.compile()`）、Zod 3.24+（`zod/v3`）、Valibot、ArkType など Standard Schema v1 準拠のバリデータをそのまま渡せます。`~standard.validate` を使うため、Zod の同期コンパイル済み高速パスも効きます。
+- **`wrapRequest` で `ok(undefined)` を返すと `204 No Content`。** 以前は `res.status(200).json(undefined)` で空ボディの JSON 応答になっていました。`httpRequest.status` も `204` になります。
+- **`beforeUserCreated` のセルフサインアップを権限変更アラートから除外。** `auditEvent` は `"user_created"` のまま、`permission-changes` アラート・コンソールレシピ・`digest` の `privilege-change` 系ルールで `beforeCreate` 由来を除外しました。既存の Cloud Monitoring ポリシーは `resultlog monitoring` での再生成・更新を推奨します。
+- **`firestoreIdempotency` のフェンシングトークン保護。** `complete` と `release` がトランザクション内で状態とトークンを検証するようになり、完了済み（`"done"`）や他インスタンスのリースを誤って上書き・削除しません。
+- **新しい API とオプション。** `wrapTask`（`onTaskDispatched`）、`wrapEvent` の `idempotencyKey` と `onSchedule` 既定キー、`wrapCall` の `auth: "required"` と `Unauthenticated`、`logContext.span()`、`configure({ secretKeys, defaultAttrs })`、`resultlog/testing` の `scheduledEvent()` と `taskRequest()`、`digest` の `errors`/`warnings`/`errorRate`・`reasoningTokens`/`cacheWriteTokens`・`spans` 集計、CLI `resultlog digest` の `--fail-on`。
+- **主な修正。** `output.ts` の防御化・無限再帰防止・`KEY_FIELDS` 補完（`eventId`、`eventType`、`securityEvents`、`duplicate`、`retries`、`spans`、`taskId`、`queueName`、`retryCount`）、`toExternalError` の `DeadlineExceeded` 分類・ヘッダ大文字小文字非区別・`retry-after-ms` / HTTP-date `Retry-After` パース、`llm.ts` の `noCacheTokens` / `incomplete_details` / `blockReason` / `ttftMs`、`unrecognized` のサンプリング保護、`monitoring.ts` の `--prefix` / `--project` と `ALIGN_DELTA` + `REDUCE_PERCENTILE` レイテンシ集計、`calls.ts` のポート付き `origin`、`digest.ts` の `audit.details` 仮名化・LLM 丸め・`sampleRate` 境界・一部タイムスタンプ欠損時のウィンドウ維持。
 
 ## 0.1 からのアップグレード
 
